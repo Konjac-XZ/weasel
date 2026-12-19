@@ -72,10 +72,6 @@ STDMETHODIMP WeaselTSF::OnLayoutChange(ITfContext* pContext,
 
 BOOL WeaselTSF::_InitTextEditSink(com_ptr<ITfDocumentMgr> pDocMgr) {
   const auto previous_context = _pTextEditSinkContext;
-  const auto reset_pending = [this] {
-    _pendingKeyEdits = std::make_shared<weasel::PendingEditState>();
-    _pendingAsyncEdits = std::make_shared<weasel::PendingEditState>();
-  };
   com_ptr<ITfSource> pSource;
   BOOL fRet;
 
@@ -90,16 +86,16 @@ BOOL WeaselTSF::_InitTextEditSink(com_ptr<ITfDocumentMgr> pDocMgr) {
     _dwTextEditSinkCookie = TF_INVALID_COOKIE;
   }
   if (pDocMgr == NULL) {
-    reset_pending();
+    _ResetPendingEdits();
     return TRUE;
   }
 
   if (pDocMgr->GetTop(&_pTextEditSinkContext) != S_OK) {
-    reset_pending();
+    _ResetPendingEdits();
     return FALSE;
   }
   if (previous_context != _pTextEditSinkContext)
-    reset_pending();
+    _ResetPendingEdits();
 
   if (_pTextEditSinkContext == NULL)
     return TRUE;
@@ -123,7 +119,7 @@ BOOL WeaselTSF::_InitTextEditSink(com_ptr<ITfDocumentMgr> pDocMgr) {
   }
   if (fRet == FALSE) {
     _pTextEditSinkContext = nullptr;
-    reset_pending();
+    _ResetPendingEdits();
   }
 
   return fRet;

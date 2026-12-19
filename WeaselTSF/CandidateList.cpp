@@ -449,6 +449,9 @@ void WeaselTSF::HandleUICallback(size_t* const sel,
                                  size_t* const hov,
                                  bool* const next,
                                  bool* const scroll_next) {
+  if (!_pEditSessionContext ||
+      (_pTextEditSinkContext && _pTextEditSinkContext != _pEditSessionContext))
+    return;
   if (sel)
     _SelectCandidateOnCurrentPage(*sel);
   else if (hov)

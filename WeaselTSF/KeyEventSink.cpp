@@ -8,24 +8,33 @@ static weasel::KeyEvent prevKeyEvent;
 static BOOL prevfEaten = FALSE;
 static int keyCountToSimulate = 0;
 
-void WeaselTSF::_ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
+// Return whether this event sent a request. An uneaten key may still have a
+// reply, while a bypassed key must never replay the preceding commit.
+bool WeaselTSF::_ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
+  // The keyboard check calls the host's GetFocus/GetTop. Do not enqueue
+  // this key in a different context if one of those calls moves focus.
+  const auto queue = _pendingKeyEdits;
+  const auto target = _pTextEditSinkContext;
+  const bool focused = _hasFocus;
   // when _IsKeyboardDisabled don't eat the key,
   // when keyboard closable and keyboard closed, don't eat the key
   if ((_isToOpenClose && !_IsKeyboardOpen()) || _IsKeyboardDisabled()) {
     *pfEaten = FALSE;
-    return;
+    return false;
   }
 
   // if server connection is Not OK, don't eat it.
-  if (!_EnsureServerConnected()) {
+  if (queue != _pendingKeyEdits || !_EnsureServerConnected() ||
+      target != _pTextEditSinkContext || (focused && !_hasFocus)) {
     *pfEaten = FALSE;
-    return;
+    return false;
   }
   weasel::KeyEvent ke;
   GetKeyboardState(_lpbKeyState);
   if (!ConvertKeyEvent(static_cast<UINT>(wParam), lParam, _lpbKeyState, ke)) {
     /* Unknown key event */
     *pfEaten = FALSE;
+    return false;
   } else {
     // cheet key code when vertical auto reverse happened, swap up and down
     if (_cand->GetIsReposition()) {
@@ -34,7 +43,8 @@ void WeaselTSF::_ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
       else if (ke.keycode == ibus::Down)
         ke.keycode = ibus::Up;
     }
-    if (!keyCountToSimulate)
+    const bool sent = !keyCountToSimulate;
+    if (sent)
       *pfEaten = (BOOL)m_client.ProcessKeyEvent(ke);
 
     if (ke.keycode == ibus::Caps_Lock) {
@@ -59,15 +69,12 @@ void WeaselTSF::_ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
 
     prevfEaten = *pfEaten;
     prevKeyEvent = ke;
+    return sent;
   }
 }
 
 STDMETHODIMP WeaselTSF::OnSetFocus(BOOL fForeground) {
   _hasFocus = !!fForeground;
-  if (!fForeground) {
-    _pendingKeyEdits = std::make_shared<weasel::PendingEditState>();
-    _pendingAsyncEdits = std::make_shared<weasel::PendingEditState>();
-  }
   if (fForeground)
     m_client.FocusIn();
   else {
@@ -97,10 +104,10 @@ STDMETHODIMP WeaselTSF::OnTestKeyDown(ITfContext* pContext,
     *pfEaten = TRUE;
     return S_OK;
   }
-  _ProcessKeyEvent(wParam, lParam, pfEaten);
-  _UpdateComposition(pContext);
-  if (*pfEaten)
-    _fTestKeyDownPending = TRUE;
+  const bool sent = _ProcessKeyEvent(wParam, lParam, pfEaten);
+  _fTestKeyDownPending = *pfEaten;
+  if (sent)
+    _UpdateComposition(pContext);
   return S_OK;
 }
 
@@ -113,8 +120,8 @@ STDMETHODIMP WeaselTSF::OnKeyDown(ITfContext* pContext,
     _fTestKeyDownPending = FALSE;
     *pfEaten = TRUE;
   } else {
-    _ProcessKeyEvent(wParam, lParam, pfEaten);
-    _UpdateComposition(pContext);
+    if (_ProcessKeyEvent(wParam, lParam, pfEaten))
+      _UpdateComposition(pContext);
   }
   return S_OK;
 }
@@ -128,10 +135,10 @@ STDMETHODIMP WeaselTSF::OnTestKeyUp(ITfContext* pContext,
     *pfEaten = TRUE;
     return S_OK;
   }
-  _ProcessKeyEvent(wParam, lParam, pfEaten);
-  _UpdateComposition(pContext);
-  if (*pfEaten)
-    _fTestKeyUpPending = TRUE;
+  const bool sent = _ProcessKeyEvent(wParam, lParam, pfEaten);
+  _fTestKeyUpPending = *pfEaten;
+  if (sent)
+    _UpdateComposition(pContext);
   return S_OK;
 }
 
@@ -144,8 +151,7 @@ STDMETHODIMP WeaselTSF::OnKeyUp(ITfContext* pContext,
     _fTestKeyUpPending = FALSE;
     *pfEaten = TRUE;
   } else {
-    _ProcessKeyEvent(wParam, lParam, pfEaten);
-    if (!_async_edit)
+    if (_ProcessKeyEvent(wParam, lParam, pfEaten))
       _UpdateComposition(pContext);
   }
   return S_OK;

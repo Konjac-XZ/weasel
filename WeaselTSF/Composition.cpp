@@ -433,7 +433,7 @@ STDMETHODIMP WeaselTSF::OnCompositionTerminated(TfEditCookie ecWrite,
 }
 
 void WeaselTSF::_AbortComposition(bool clear) {
-  m_client.ClearComposition();
+  _ClearComposition();
   if (_IsComposing()) {
     _EndComposition(_pEditSessionContext, clear);
   } else {

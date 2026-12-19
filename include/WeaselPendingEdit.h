@@ -1,6 +1,9 @@
 #pragma once
 
+#include <cstdint>
+#include <deque>
 #include <memory>
+#include <string>
 #include <utility>
 
 namespace weasel {
@@ -21,9 +24,78 @@ inline AsyncRefreshAction PlanAsyncRefresh(bool current_target,
                         : AsyncRefreshAction::Ignore;
 }
 
-// Used only on a TSF apartment thread. Each focused context gets its own state.
+// Each focused TSF context has its own apartment-local queue. A second pipe
+// transaction (including a caret update) overwrites the first reply. Keep
+// the exact wire data until TSF grants a write cookie for that context.
+class KeyEditQueue {
+ public:
+  using Id = uint64_t;
+  Id revision() const { return serial_; }
+
+  Id Append(const wchar_t* data, size_t length) {
+    entries_.push_back({++serial_, std::wstring(data, length)});
+    return serial_;
+  }
+  void Cancel(Id id) {
+    for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+      if (it->id == id) {
+        entries_.erase(it);
+        return;
+      }
+    }
+  }
+  void Clear() { entries_.clear(); }
+  bool Pending() const { return applying_ || !entries_.empty(); }
+
+  // A synchronous B grant can overtake an asynchronous A grant. Apply A
+  // before B using B's same-context write cookie. A's late grant is a no-op.
+  void Grant(Id id) {
+    if (id > granted_)
+      granted_ = id;
+  }
+  template <typename Apply>
+  void Drain(Apply apply) {
+    if (applying_)
+      return;  // A nested grant extended the current drain.
+    applying_ = true;
+    while (!entries_.empty() && entries_.front().id <= granted_) {
+      auto reply = std::move(entries_.front().response);
+      entries_.pop_front();
+      apply(reply);
+    }
+    applying_ = false;
+  }
+
+ private:
+  struct Entry {
+    Id id;
+    std::wstring response;
+  };
+  std::deque<Entry> entries_;
+  Id serial_ = 0, granted_ = 0;
+  bool applying_ = false;
+};
+
+// The timer is for failed/cancelled async lock requests only. Normal edits
+// resume a deferred pull on completion, including cancellation by the host.
 struct PendingEditState {
   unsigned int count = 0;
+  bool refreshing = false;
+  bool resume_posted = false;
+  uint32_t deferred = 0;
+  uint32_t retry = 0;
+  unsigned int failures = 0;
+
+  void NewNotification() { deferred = retry = failures = 0; }
+  bool ShouldResume(bool keys_pending) const {
+    return deferred && !keys_pending && !count && !refreshing && !resume_posted;
+  }
+  unsigned int RetryDelay(uint32_t session) {
+    if (failures >= 3)
+      return 0;
+    retry = session;
+    return 10u << failures++;
+  }
 };
 
 class PendingEditGuard {
@@ -36,11 +108,12 @@ class PendingEditGuard {
   PendingEditGuard& operator=(const PendingEditGuard&) = delete;
   ~PendingEditGuard() { Complete(); }
 
-  void Complete() {
-    if (pending_) {
-      --state_->count;
-      pending_ = false;
-    }
+  bool Complete() {
+    if (!pending_)
+      return false;
+    --state_->count;
+    pending_ = false;
+    return true;
   }
   const std::shared_ptr<PendingEditState>& state() const { return state_; }
 

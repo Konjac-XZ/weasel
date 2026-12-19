@@ -39,8 +39,13 @@ Repeated identical property values also notify in librime 1.17.0.
 Notifications only enqueue work. The server message thread drains that work
 under the same API mutex as normal pipe requests. It uses try-lock and a retry
 timer: it must not block on a worker that may be waiting for Windows messages.
-Refreshes are coalesced per session/revision. An unknown, destroyed, unfocused
-or superseded session cannot repaint another client's candidate window.
+Refreshes are coalesced per session/revision. A batch of completions and
+refreshes shares one posted wakeup. The queue clears its signalled flag when
+it takes the batch, so a worker posting during a callback signals the next
+batch. If the busy server cannot arm its timer, it reposts the signal. A
+failed repost leaves the next producer free to wake the queue. An unknown,
+destroyed, unfocused or superseded session cannot repaint another client's
+candidate window.
 
 The candidate window belongs to the TSF client. Updated clients advertise a
 message-only window in `session.notification_window`. The server posts a
@@ -50,19 +55,30 @@ a TSF edit session, and **then** pulls current state with
 inline preedit under the granted edit cookie and updates both the candidate
 window and TSF UI-element data. Windows messages contain no pointers or
 candidate snapshots and work between 32-bit and 64-bit processes.
-Pending normal edit sessions take precedence: the async pull is deferred until
-their pipe responses have been consumed, preserving commits and key ordering.
-This also preserves a notification arriving before the first key establishes
-composing state. Candidate refresh does not require a local TSF composition:
+Pending normal edits take precedence. The client copies each ordinary key
+reply before giving control back to TSF. The next pipe transaction can
+therefore reuse the buffer safely. If a write grant for the same context
+overtakes an earlier grant, the client consumes the replies in input order
+through the granted key. Each commit is applied at most once. Dropping a
+pending request cancels its unconsumed reply.
+
+A refresh that arrives before the first key establishes composing state is
+retained. Completing or cancelling the last ordinary edit posts one resume
+message, with no timer polling while a normal edit is outstanding. TSF may
+deny a refresh lock or release the request before granting it. The client
+retries those failures after 10, 20 and 40 ms, then waits for a new
+notification. Candidate refresh does not require a local TSF composition:
 non-inline hosts may terminate its empty text while Rime remains composing.
 While holding a granted edit cookie, normal and async response handlers apply
 composition start/end, committed text, inline preedit and positioning directly.
 They do not enqueue child edits whose stale snapshots could run after a newer
 async candidate refresh.
-Both normal and async edit requests own context-scoped pending guards. A host
-can cancel a request by releasing it; this also clears its pending count.
-Late requests from an old context cannot decrement or execute against a new
-context's state. The notification window and its per-instance window class are
+Focus loss, explicit composition clearing, session replacement and deactivation
+invalidate outstanding replies, pending pulls and retry messages. A one-shot
+timer on the TSF notification window handles delayed server reconnection. The
+client checks that the edit context remains current across reentrant host
+callbacks, even if focus returns to the same context pointer or the server
+reuses a numeric session ID. The notification window and its window class are
 destroyed/unregistered on deactivation, allowing safe DLL unload/reload.
 The client permits only this fixed, pointer-free notification through its
 window's UIPI filter, allowing an ordinary server to notify an elevated host.
@@ -168,8 +184,11 @@ returns `False`, the caller retains ownership. Callbacks must not throw, pump
 messages, wait for workers, perform long inference, or commit text. Keep both
 callbacks and their code loaded until pending results have been disposed.
 Join workers in the plugin finalizer; workers must stop using librime after
-finalization. The queue is bounded at 256 accepted completions; a full queue or
-failed wakeup returns `False`.
+finalization. The queue holds at most 256 completions awaiting application.
+When full, it can move up to 256 expired results to a separate bounded batch
+for disposal at the next dispatch or shutdown. This frees capacity after an
+input change without running plugin callbacks on workers or under a notification
+lock. A saturated queue or a failed initial wakeup returns `False`.
 
 Refresh notifications generated synchronously while applying, displaying or
 reading an async refresh are suppressed to prevent feedback loops. Independent
@@ -233,12 +252,28 @@ input, chord-release retranslation, frontend option retranslation, cross-session
 global option synchronization, accepted-then-stale results, focus loss, session
 destruction, late posts,
 maintenance/reinitialization, coalescing, feedback suppression and disposal.
-The same test binary exercises cancellation and context isolation of the
-pending-edit guard used by TSF's normal and asynchronous edit requests.
+The queue tests cover saturation, concurrent workers during draining and
+shutdown, failed wakeups, and exactly-once disposal. A private message-mode
+pipe exercises the production receive buffer with delayed and reordered
+key replies, including bodyless and truncated messages.
 All Rime configuration/dictionaries/logs are placed in the test build directory;
 no installed input method or personal Rime data is used.
 
-This is a headless frontend integration test. Its notification window simulates
-the TSF wakeup recipient. Compiling the TSF DLL does not verify a real host's
-COM edit-session scheduling, UIPI restrictions, UI-less candidate integration,
-or on-screen positioning. Those require a separate installed-host smoke test.
+The second test, `tsf-edits`, links the real TSF edit-session and key-event
+handlers to a fake COM host and an in-memory IPC peer. It drives the real
+message-only window, delayed and synchronous grants, cancellation, repeated
+key tests, focus reentry and bounded retries. The headless tests do not verify
+an installed application's own COM scheduling, UIPI restrictions, UI-less
+candidate integration or on-screen positioning.
+
+To compare queue overhead across builds, run the optional benchmark on the
+same machine and architecture.
+
+```powershell
+cmake --build build/TestAsyncUI --config Release --target AsyncQueueBenchmark
+build/TestAsyncUI/Release/AsyncQueueBenchmark.exe
+```
+
+It reports the wakeup count and median and 95th-percentile microseconds per
+burst, including delivery of all Windows thread messages. It excludes plugin
+inference, IPC, application scheduling and rendering.

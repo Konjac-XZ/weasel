@@ -4,6 +4,7 @@
 #include <Windows.h>
 #include <resource.h>
 #include <WeaselUtility.h>
+#include <WeaselAsync.h>
 
 namespace weasel {
 class PipeServer : public PipeChannel<DWORD, PipeMessage>,
@@ -44,7 +45,8 @@ LRESULT ServerImpl::OnAsyncUI(UINT uMsg,
   // Never block the window thread on that lock (including during shutdown).
   std::unique_lock<std::mutex> lock(g_api_mutex, std::try_to_lock);
   if (!lock.owns_lock()) {
-    SetTimer(kAsyncUITimer, 10);
+    if (!SetTimer(kAsyncUITimer, 10) && !AsyncUI::instance().RetryWakeup())
+      LOG(WARNING) << "Cannot reschedule async UI dispatch: " << GetLastError();
     return 0;
   }
   KillTimer(kAsyncUITimer);

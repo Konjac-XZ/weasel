@@ -1,7 +1,6 @@
 ﻿#include "stdafx.h"
 
 #include <WeaselIPCData.h>
-#include <thread>
 #include <shellapi.h>
 #include <tlhelp32.h>
 #include "WeaselTSF.h"
@@ -101,12 +100,11 @@ STDMETHODIMP WeaselTSF::Deactivate() {
   m_client.SetNotificationWindow(nullptr);
   _DestroyAsyncWindow();
   _hasFocus = false;
-  _asyncRetrySession = 0;
   m_client.EndSession();
 
   _InitTextEditSink(com_ptr<ITfDocumentMgr>());
 
-  _UninitThreadMgrEventSink();
+  _UninitThreadFocusSink();
 
   _UninitKeyEventSink();
   _UninitPreservedKey();
@@ -197,8 +195,6 @@ STDMETHODIMP WeaselTSF::OnSetThreadFocus() {
 }
 STDMETHODIMP WeaselTSF::OnKillThreadFocus() {
   _hasFocus = false;
-  _pendingKeyEdits = std::make_shared<weasel::PendingEditState>();
-  _pendingAsyncEdits = std::make_shared<weasel::PendingEditState>();
   m_client.FocusOut();
   _AbortComposition();
   return S_OK;
@@ -214,11 +210,14 @@ BOOL WeaselTSF::_InitThreadFocusSink() {
   return TRUE;
 }
 void WeaselTSF::_UninitThreadFocusSink() {
+  if (_dwThreadFocusSinkCookie == TF_INVALID_COOKIE)
+    return;
   com_ptr<ITfSource> pSource;
   if (FAILED(_pThreadMgr->QueryInterface(&pSource)))
     return;
   if (FAILED(pSource->UnadviseSink(_dwThreadFocusSinkCookie)))
     return;
+  _dwThreadFocusSinkCookie = TF_INVALID_COOKIE;
 }
 
 STDMETHODIMP WeaselTSF::OnActivated(REFCLSID clsid,
@@ -239,6 +238,8 @@ STDMETHODIMP WeaselTSF::OnActivated(REFCLSID clsid,
 }
 
 void WeaselTSF::_Reconnect() {
+  // A new session can reuse the very same server-side numeric ID.
+  _ResetPendingEdits();
   m_client.Disconnect();
   m_client.Connect(NULL);
   m_client.StartSession();
@@ -275,15 +276,13 @@ bool WeaselTSF::_EnsureServerConnected() {
       };
       if (!m_client.Echo() && GetLastError() != ERROR_ALREADY_EXISTS &&
           !count_server_process()) {
-        std::wstring dir = _GetRootDir();
-        std::thread th([dir, this]() {
-          ShellExecuteW(NULL, L"open", (dir + L"\\start_service.bat").c_str(),
-                        NULL, dir.c_str(), SW_HIDE);
-          // wait 500ms, then reconnect
-          std::this_thread::sleep_for(std::chrono::milliseconds(500));
-          _Reconnect();
-        });
-        th.detach();
+        const auto dir = _GetRootDir();
+        ShellExecuteW(nullptr, L"open", (dir + L"\\start_service.bat").c_str(),
+                      nullptr, dir.c_str(), SW_HIDE);
+        // The delayed reconnect must not outlive this TSF apartment or DLL.
+        if (_asyncWindow &&
+            !SetTimer(_asyncWindow, kReconnectTimer, 500, nullptr))
+          LOG(WARNING) << "Cannot schedule server reconnect: " << GetLastError();
       }
       if (hMutex) {
         CloseHandle(hMutex);

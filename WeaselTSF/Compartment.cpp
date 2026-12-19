@@ -247,7 +247,7 @@ HRESULT WeaselTSF::_HandleCompartment(REFGUID guidCompartment) {
       BOOL isOpen = _IsKeyboardOpen();
       // clear composition when close keyboard
       if (!isOpen && _pEditSessionContext) {
-        m_client.ClearComposition();
+        _ClearComposition();
         _EndComposition(_pEditSessionContext, true);
       }
       _EnableLanguageBar(isOpen);
@@ -261,11 +261,15 @@ HRESULT WeaselTSF::_HandleCompartment(REFGUID guidCompartment) {
                                    ? ID_WEASELTRAY_ENABLE_ASCII
                                    : ID_WEASELTRAY_DISABLE_ASCII);
       if (_pEditSessionContext)
-        m_client.ClearComposition();
+        _ClearComposition();
       _UpdateLanguageBar(_status);
     }
   } else if (IsEqualGUID(guidCompartment,
                          GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION)) {
+    // Updating the language bar can synchronously report our own conversion
+    // mode write. The pipe may already contain a later key's reply.
+    if (_pendingKeyEdits->Pending() || _pendingAsyncEdits->refreshing)
+      return S_OK;
     BOOL isOpen = _IsKeyboardOpen();
     if (isOpen) {
       weasel::ResponseParser parser(NULL, NULL, &_status, NULL,

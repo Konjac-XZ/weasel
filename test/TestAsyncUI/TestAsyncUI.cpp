@@ -4,6 +4,7 @@
 #include <wtl/atlapp.h>
 #include <RimeWithWeasel.h>
 #include <ResponseParser.h>
+#include <PipeChannel.h>
 #include <WeaselAsync.h>
 #include <WeaselPendingEdit.h>
 #include "WeaselServerImpl.h"
@@ -14,6 +15,7 @@
 #include <rime/translation.h>
 #include <rime/translator.h>
 #include <atomic>
+#include <array>
 #include <boost/archive/text_woarchive.hpp>
 #include <filesystem>
 #include <fstream>
@@ -203,6 +205,168 @@ void TestQueue() {
   Check(releases == 256, "accepted cancellation did not dispose exactly once");
 }
 
+void TestQueueBursts() {
+  weasel::AsyncUI queue;
+  int wakes = 0, paints = 0;
+  queue.Start([&] {
+    ++wakes;
+    return true;
+  });
+  struct Stats {
+    int applied = 0, disposed = 0;
+    std::thread::id engine = std::this_thread::get_id();
+  } old, current_batch, other;
+  auto apply = [](RimeSessionId, void* data) -> Bool {
+    auto& stats = *static_cast<Stats*>(data);
+    Check(stats.engine == std::this_thread::get_id(), "worker applied result");
+    ++stats.applied;
+    return True;
+  };
+  auto dispose = [](void* data) {
+    auto& stats = *static_cast<Stats*>(data);
+    Check(stats.engine == std::this_thread::get_id(), "worker freed result");
+    ++stats.disposed;
+  };
+  auto post = [&](RimeSessionId session, Stats& stats) {
+    return queue.Post({session, queue.Capture(session)}, apply, dispose,
+                      &stats);
+  };
+  auto live = [](auto) { return true; };
+  auto paint = [&](auto) { ++paints; };
+  queue.Track(1);
+  queue.Track(2);
+  for (int i = 0; i != 128; ++i)
+    Check(post(1, old) && post(2, other), "mixed burst rejected early");
+  queue.Refresh(1);
+  queue.Refresh(2);
+  queue.Advance(1);
+  bool accepted = true;
+  std::thread worker([&] {
+    for (int i = 0; i != 128; ++i)
+      accepted &= post(1, current_batch);
+  });
+  worker.join();
+  Check(accepted && !post(1, current_batch) && wakes == 1 && !old.disposed,
+        "stale results blocked current input or duplicate wakeup");
+  queue.Dispatch(live, paint);
+  Check(!old.applied && old.disposed == 128 && current_batch.applied == 128 &&
+            current_batch.disposed == 128 && other.applied == 128 &&
+            other.disposed == 128 && paints == 2,
+        "stale retirement lost, applied or double-freed a result");
+
+  Check(post(1, current_batch), "new burst rejected");
+  queue.Dispatch(live, [&](auto session) {
+    if (session != 1)
+      return;
+    Check(post(2, other), "post during dispatch rejected");
+    // Simulate a nested pump consuming the newly posted wakeup.
+    queue.Dispatch(live, paint);
+  });
+  Check(wakes == 3 && current_batch.applied == 129 && other.applied == 129,
+        "reentrant dispatch lost a wakeup");
+  queue.Dispatch(live, paint);
+  Check(other.applied == 129, "nested result applied twice");
+
+  for (int i = 0; i != 256; ++i)
+    Check(post(1, old), "full old batch rejected");
+  queue.Remove(1);
+  queue.Track(1);
+  for (int i = 0; i != 256; ++i)
+    Check(post(1, current_batch), "old session filled capacity");
+  queue.Advance(1);
+  Check(!post(1, current_batch) && wakes == 4, "retired queue not bounded");
+  queue.Stop();
+  Check(old.disposed == 384 && current_batch.disposed == 385 &&
+            current_batch.applied == 129 && !old.applied,
+        "shutdown did not release both queues exactly once");
+
+  queue.Start([&] { return ++wakes != 5; });
+  queue.Track(1);
+  Check(!post(1, current_batch) && post(1, current_batch) && wakes == 6,
+        "failed wakeup suppressed a subsequent wakeup");
+  queue.Dispatch(live, paint);
+  Check(current_batch.disposed == 386, "ownership transferred on failed wakeup");
+  queue.Stop();
+
+  wakes = 0;
+  queue.Start([&] { return ++wakes != 3 && wakes != 6; });
+  queue.Track(1);
+  queue.Refresh(1);
+  Check(queue.RetryWakeup() && wakes == 2, "missing timer fallback signal");
+  Check(!queue.RetryWakeup(), "timer fallback failure not reported");
+  queue.Refresh(1);
+  Check(wakes == 4, "repeated refresh could not recover lost signal");
+  queue.Dispatch(live, paint);
+  for (int i = 0; i != 256; ++i)
+    Check(post(1, current_batch), "full queue after timer failure");
+  Check(!queue.RetryWakeup() && !post(1, current_batch) && wakes == 7,
+        "saturated queue could not recover lost signal");
+  queue.Dispatch(live, paint);
+  Check(current_batch.disposed == 642, "timer fallback lost accepted work");
+  queue.Stop();
+}
+
+void TestConcurrentPosts() {
+  // As in the server, Dispatch/Stop run serially while worker posts overlap.
+  constexpr int kWorkers = 4, kJobs = 2048;
+  struct Payload {
+    bool accepted = false;
+    unsigned applied = 0, disposed = 0;
+  };
+  auto apply = [](RimeSessionId, void* data) -> Bool {
+    ++static_cast<Payload*>(data)->applied;
+    return False;
+  };
+  auto dispose = [](void* data) { ++static_cast<Payload*>(data)->disposed; };
+  for (bool stop_early : {false, true}) {
+    weasel::AsyncUI queue;
+    std::vector<Payload> jobs(kWorkers * kJobs);
+    std::atomic<bool> wake = false, start = false;
+    std::atomic<int> finished = 0, attempted = 0;
+    queue.Start([&] {
+      wake = true;
+      return true;
+    });
+    queue.Track(1);
+    auto ticket = queue.Capture(1);
+    std::array<std::thread, kWorkers> workers;
+    for (int i = 0; i != kWorkers; ++i) {
+      workers[i] = std::thread([&, i] {
+        while (!start)
+          std::this_thread::yield();
+        for (int j = 0; j != kJobs; ++j) {
+          auto& job = jobs[i * kJobs + j];
+          job.accepted = queue.Post({1, ticket}, apply, dispose, &job);
+          ++attempted;
+        }
+        ++finished;
+      });
+    }
+    start = true;
+    auto drain = [&] {
+      queue.Dispatch([](auto) { return true; }, [](auto) {});
+    };
+    while (finished != kWorkers) {
+      if (stop_early && attempted >= 32)
+        break;
+      if (wake.exchange(false))
+        drain();
+      else
+        std::this_thread::yield();
+    }
+    if (!stop_early && wake.exchange(false))
+      drain();
+    queue.Stop();
+    for (auto& worker : workers)
+      worker.join();
+    for (const auto& job : jobs)
+      Check(job.disposed == unsigned(job.accepted) &&
+                job.applied <= job.disposed &&
+                (stop_early || job.applied == job.disposed),
+            "worker post lost, duplicated or incorrectly owned");
+  }
+}
+
 void TestWireCompatibility() {
   std::ifstream file(
       std::filesystem::path(WEASEL_TEST_FIXTURES) / "style-0.17.4.archive",
@@ -332,6 +496,114 @@ void TestPendingEdits() {
   old_edit.reset();
   Check(!previous->count && current->count == 1,
         "old context cancellation changed a new context's pending count");
+
+  weasel::PendingEditState state;
+  state.deferred = 7;
+  Check(!state.ShouldResume(true) && state.ShouldResume(false),
+        "deferred refresh did not wait for last normal edit");
+  state.resume_posted = true;
+  Check(!state.ShouldResume(false), "posted duplicate refresh");
+  state.resume_posted = false;
+  for (unsigned delay : {10u, 20u, 40u, 0u})
+    Check(state.RetryDelay(7) == delay, "incorrect retry cap or backoff");
+  state.NewNotification();
+  Check(!state.retry && !state.deferred && state.RetryDelay(8) == 10,
+        "new notification did not renew retry budget");
+}
+
+void TestDelayedKeyReplies() {
+  // A local, message-mode pipe exercises the production receive buffer. Use
+  // small messages so no server thread or installed service is required.
+  const auto name = L"\\\\.\\pipe\\WeaselKeyReplyTest." +
+                    std::to_wstring(GetCurrentProcessId());
+  auto sender =
+      CreateNamedPipe(name.c_str(), PIPE_ACCESS_OUTBOUND,
+                      PIPE_TYPE_MESSAGE | PIPE_WAIT, 1, 4096, 4096, 0, nullptr);
+  Check(sender != INVALID_HANDLE_VALUE, "create key reply test pipe");
+  auto receiver = CreateFile(name.c_str(), GENERIC_READ | FILE_WRITE_ATTRIBUTES,
+                             0, nullptr, OPEN_EXISTING, 0, nullptr);
+  DWORD mode = PIPE_READMODE_MESSAGE;
+  Check(receiver != INVALID_HANDLE_VALUE &&
+            SetNamedPipeHandleState(receiver, &mode, nullptr, nullptr),
+        "open key reply test pipe");
+  struct TestReceiver : weasel::PipeChannel<weasel::PipeMessage> {
+    TestReceiver() : PipeChannel(L"") {}
+    void Read(HANDLE pipe) {
+      DWORD result;
+      _Receive(pipe, &result, sizeof(result));
+    }
+  } channel;
+  weasel::KeyEditQueue queue;
+  auto receive = [&](const std::wstring& body, bool truncate = false) {
+    std::wstring packet(sizeof(DWORD) / sizeof(wchar_t), L'\0');
+    packet += body;
+    DWORD written;
+    const DWORD size = static_cast<DWORD>(packet.size() * sizeof(wchar_t)) -
+                       static_cast<DWORD>(truncate);
+    Check(WriteFile(sender, packet.data(), size, &written, nullptr) &&
+              written == size,
+          "write key reply");
+    channel.Read(receiver);
+    weasel::KeyEditQueue::Id id = 0;
+    weasel::ResponseHandler capture = [&](LPWSTR data, DWORD length) {
+      Check(length >= WEASEL_IPC_BUFFER_LENGTH, "legacy buffer length changed");
+      id = queue.Append(data, wcsnlen_s(data, length));
+      return true;
+    };
+    channel.HandleResponseData(capture);
+    return id;
+  };
+  for (bool reverse : {false, true}) {
+    const auto first =
+        receive(L"action=commit,status\ncommit=甲\nstatus.composing=0\n.\n");
+    const auto next =
+        receive(L"action=ctx,status\nctx.preedit=yi\nstatus.composing=1\n.\n");
+    Check(first && next && !receive(L"") && !receive(L"bad", true),
+          "missing response or stale response after bodyless/truncated IPC");
+    std::wstring committed;
+    weasel::Context context;
+    weasel::Status status;
+    int reply_count = 0;
+    auto consume = [&](std::wstring& data) {
+      Check(queue.Pending(), "async refresh interrupted normal edit");
+      std::wstring commit;
+      weasel::ResponseParser parser(&commit, &context, &status);
+      Check(parser(data.data(), static_cast<UINT>(data.size())),
+            "parse delayed key reply");
+      committed += commit;
+      ++reply_count;
+    };
+    queue.Grant(reverse ? next : first);
+    queue.Drain(consume);
+    Check(committed == L"甲" && reply_count == (reverse ? 2 : 1),
+          "a later response overwrote the first commit");
+    queue.Grant(reverse ? first : next);
+    queue.Drain(consume);
+    Check(reply_count == 2 && committed == L"甲" && context.preedit.str == L"yi" &&
+              status.composing && !queue.Pending(),
+          "delayed key replies out of order or replayed");
+  }
+  CloseHandle(receiver);
+  CloseHandle(sender);
+
+  auto first = queue.Append(L"A", 1);
+  auto cancelled = queue.Append(L"B", 1);
+  auto last = queue.Append(L"C", 1);
+  queue.Cancel(cancelled);
+  queue.Grant(first);
+  std::wstring text;
+  queue.Drain([&](std::wstring& reply) {
+    text += reply;
+    if (reply == L"A") {
+      queue.Grant(last);
+      queue.Drain([](auto&) { Check(false, "reentrant edit ran early"); });
+    }
+  });
+  Check(text == L"AC" && !queue.Pending(), "nested key grant lost or replayed");
+  const auto stale = queue.Append(L"old", 3);
+  queue.Clear();
+  queue.Grant(stale);
+  queue.Drain([](auto&) { Check(false, "stale grant applied after reset"); });
 }
 
 void TestStalledClientQuit() {
@@ -402,8 +674,11 @@ int main(int argc, char** argv) {
   try {
     Check(argc == 2, "fixture directory required");
     TestQueue();
+    TestQueueBursts();
+    TestConcurrentPosts();
     TestWireCompatibility();
     TestPendingEdits();
+    TestDelayedKeyReplies();
     _Module.Init(nullptr, GetModuleHandle(nullptr));
     TestStalledClientQuit();
     _Module.Term();

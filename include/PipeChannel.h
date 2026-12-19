@@ -16,6 +16,7 @@ class PipeChannelBase {
     std::unique_ptr<char[]> buffer;
     std::unique_ptr<Stream> write_stream;
     bool has_body;
+    size_t received_bytes = 0;
 
     ChannelContext(size_t bs)
         : buffer(std::make_unique<char[]>(bs)), has_body(false) {}
@@ -142,14 +143,18 @@ class PipeChannel : public PipeChannelBase {
       return false;
     }
 
-    // Use whole buffer to receive data in client
-    return handler((LPWSTR)_GetContext()->buffer.get(),
-                   (UINT)(buff_size * sizeof(char) / sizeof(wchar_t)));
+    auto ctx = _GetContext();
+    if (!ctx->received_bytes || ctx->received_bytes % sizeof(wchar_t))
+      return false;
+    // Existing clients read a fixed-size zero-padded response.
+    return handler(reinterpret_cast<LPWSTR>(ctx->buffer.get()),
+                   static_cast<UINT>(buff_size / sizeof(wchar_t)));
   }
 
  protected:
   void _Send(HANDLE pipe, Msg& msg) {
     auto ctx = _GetContext();
+    ctx->received_bytes = 0;
     char* pbuff = ctx->buffer.get();
     DWORD lwritten = 0;
 

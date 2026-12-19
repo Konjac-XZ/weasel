@@ -142,6 +142,10 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   bool _CreateAsyncWindow();
   void _DestroyAsyncWindow();
   void _RefreshAsyncUI(DWORD session);
+  void _ResumeDeferredRefresh();
+  void _RetryAsyncRefresh(
+      DWORD session,
+      const std::shared_ptr<weasel::PendingEditState>& state);
   HRESULT _ApplyAsyncUI(TfEditCookie ec,
                         ITfContext* context,
                         DWORD session,
@@ -149,7 +153,8 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   HRESULT _DoTrackedKeyEdit(
       TfEditCookie ec,
       ITfContext* context,
-      const std::shared_ptr<weasel::PendingEditState>& state);
+      const std::shared_ptr<weasel::KeyEditQueue>& queue,
+      weasel::KeyEditQueue::Id id);
   static LRESULT CALLBACK _AsyncWindowProc(HWND window,
                                            UINT message,
                                            WPARAM wparam,
@@ -194,7 +199,10 @@ class WeaselTSF : public ITfTextInputProcessorEx,
 
   BOOL _InitKeyEventSink();
   void _UninitKeyEventSink();
-  void _ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten);
+  bool _ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten);
+  void _ResetPendingEdits(bool preserve_key_test = false);
+  void _ClearComposition();
+  void _ApplyKeyResponse(TfEditCookie ec, std::wstring& response);
 
   BOOL _InitPreservedKey();
   void _UninitPreservedKey();
@@ -216,6 +224,7 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   HRESULT _HandleCompartment(REFGUID guidCompartment);
 
   void _Reconnect();
+  static constexpr UINT_PTR kReconnectTimer = WM_APP + 0x347;
   std::wstring _GetRootDir();
 
   bool isImmersive() const {
@@ -252,13 +261,11 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   weasel::Client m_client;
   HWND _asyncWindow = nullptr;
   ATOM _asyncWindowClass = 0;
-  DWORD _asyncRetrySession = 0;
-  std::shared_ptr<weasel::PendingEditState> _pendingKeyEdits =
-      std::make_shared<weasel::PendingEditState>();
+  UINT_PTR _asyncGeneration = 1;
+  std::shared_ptr<weasel::KeyEditQueue> _pendingKeyEdits =
+      std::make_shared<weasel::KeyEditQueue>();
   std::shared_ptr<weasel::PendingEditState> _pendingAsyncEdits =
       std::make_shared<weasel::PendingEditState>();
-  unsigned int _normalEditDepth = 0;
-  bool _asyncRefreshing = false;
   bool _hasFocus = false;
   DWORD _activateFlags;
 
@@ -267,7 +274,6 @@ class WeaselTSF : public ITfTextInputProcessorEx,
 
   // guidatom for the display attibute.
   TfGuidAtom _gaDisplayAttributeInput;
-  BOOL _async_edit = false;
   BOOL _committed = false;
   BOOL _isToOpenClose = false;
   std::shared_ptr<weasel::Context> _pendingUIContext;

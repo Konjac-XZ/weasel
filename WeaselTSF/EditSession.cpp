@@ -5,19 +5,32 @@
 #include "EditSession.h"
 
 namespace {
+constexpr UINT kResumeAsync = WM_APP + 0x346;
+
 class TrackedKeyEditSession : public CEditSession {
  public:
   TrackedKeyEditSession(WeaselTSF* service,
                         ITfContext* context,
-                        std::shared_ptr<weasel::PendingEditState> state)
-      : CEditSession(service, context), pending_(std::move(state)) {}
+                        std::shared_ptr<weasel::KeyEditQueue> queue,
+                        weasel::KeyEditQueue::Id id)
+      : CEditSession(service, context), queue_(std::move(queue)), id_(id) {}
+  ~TrackedKeyEditSession() override { Cancel(); }
+  void Cancel() {
+    if (id_) {
+      queue_->Cancel(std::exchange(id_, 0));
+      _pTextService->_ResumeDeferredRefresh();
+    }
+  }
   STDMETHODIMP DoEditSession(TfEditCookie ec) override {
-    pending_.Complete();
-    return _pTextService->_DoTrackedKeyEdit(ec, _pContext, pending_.state());
+    if (!id_)
+      return S_OK;
+    return _pTextService->_DoTrackedKeyEdit(ec, _pContext, queue_,
+                                            std::exchange(id_, 0));
   }
 
  private:
-  weasel::PendingEditGuard pending_;
+  std::shared_ptr<weasel::KeyEditQueue> queue_;
+  weasel::KeyEditQueue::Id id_;
 };
 
 class AsyncRefreshEditSession : public CEditSession {
@@ -29,8 +42,14 @@ class AsyncRefreshEditSession : public CEditSession {
       : CEditSession(service, context),
         session_(session),
         pending_(std::move(state)) {}
+  ~AsyncRefreshEditSession() override { Cancel(); }
+  void Cancel() {
+    if (pending_.Complete())
+      _pTextService->_RetryAsyncRefresh(session_, pending_.state());
+  }
   STDMETHODIMP DoEditSession(TfEditCookie ec) override {
-    pending_.Complete();
+    if (!pending_.Complete())
+      return S_OK;
     return _pTextService->_ApplyAsyncUI(ec, _pContext, session_,
                                         pending_.state());
   }
@@ -64,6 +83,7 @@ bool WeaselTSF::_CreateAsyncWindow() {
 
 void WeaselTSF::_DestroyAsyncWindow() {
   if (_asyncWindow) {
+    KillTimer(_asyncWindow, kReconnectTimer);
     DestroyWindow(_asyncWindow);
     _asyncWindow = nullptr;
   }
@@ -73,28 +93,60 @@ void WeaselTSF::_DestroyAsyncWindow() {
   }
 }
 
+void WeaselTSF::_ResetPendingEdits(bool preserve_key_test) {
+  if (_asyncWindow && _pendingAsyncEdits->retry)
+    KillTimer(_asyncWindow, _asyncGeneration);
+  if (++_asyncGeneration == kReconnectTimer)
+    ++_asyncGeneration;
+  _pendingKeyEdits->Clear();
+  _pendingKeyEdits = std::make_shared<weasel::KeyEditQueue>();
+  _pendingAsyncEdits = std::make_shared<weasel::PendingEditState>();
+  if (!preserve_key_test)
+    _fTestKeyDownPending = _fTestKeyUpPending = FALSE;
+  _hasPendingUI = false;
+  _pendingUIContext.reset();
+}
+
+void WeaselTSF::_ClearComposition() {
+  _ResetPendingEdits();
+  _status.composing = false;
+  m_client.ClearComposition();
+}
+
 void WeaselTSF::_UpdateComposition(com_ptr<ITfContext> context) {
-  HRESULT result = E_FAIL;
-  if (context != _pEditSessionContext) {
-    _pendingKeyEdits = std::make_shared<weasel::PendingEditState>();
-    _pendingAsyncEdits = std::make_shared<weasel::PendingEditState>();
-  }
+  if (!context)
+    return;
+  // Snapshot before RequestEditSession can reenter TSF or another key can
+  // reuse this thread's pipe buffer. A header-only IPC response has no edit.
+  if (context != _pEditSessionContext)
+    _ResetPendingEdits(true);
+  weasel::KeyEditQueue::Id id = 0;
+  if (!m_client.GetResponseData([&](LPWSTR data, DWORD length) {
+        id = _pendingKeyEdits->Append(data, wcsnlen_s(data, length));
+        return true;
+      }))
+    return;
   _pEditSessionContext = context;
-  com_ptr<ITfEditSession> edit;
-  edit.Attach(new TrackedKeyEditSession(this, context, _pendingKeyEdits));
-  context->RequestEditSession(_tfClientId, edit,
-                              TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &result);
-  _async_edit = result == TF_S_ASYNC;
-  // Failure/cancellation releases the wrapper and therefore its pending count.
+  com_ptr<TrackedKeyEditSession> edit;
+  edit.Attach(new TrackedKeyEditSession(this, context, _pendingKeyEdits, id));
+  HRESULT result = E_FAIL;
+  HRESULT hr = context->RequestEditSession(
+      _tfClientId, edit, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &result);
+  if (FAILED(hr) || FAILED(result))
+    edit->Cancel();
 }
 
 HRESULT WeaselTSF::_DoTrackedKeyEdit(
     TfEditCookie ec,
     ITfContext* context,
-    const std::shared_ptr<weasel::PendingEditState>& state) {
-  if (state != _pendingKeyEdits || context != _pEditSessionContext ||
-      !_pThreadMgr)
+    const std::shared_ptr<weasel::KeyEditQueue>& queue,
+    weasel::KeyEditQueue::Id id) {
+  if (queue != _pendingKeyEdits || context != _pEditSessionContext ||
+      !_pThreadMgr) {
+    queue->Cancel(id);
     return S_OK;
+  }
+  queue->Grant(id);
   return DoEditSession(ec);
 }
 
@@ -109,16 +161,33 @@ LRESULT CALLBACK WeaselTSF::_AsyncWindowProc(HWND window,
   }
   auto self =
       reinterpret_cast<WeaselTSF*>(GetWindowLongPtr(window, GWLP_USERDATA));
-  if (self && message == WM_WEASEL_ASYNC_CLIENT) {
-    if (self->m_client.IsSession(static_cast<DWORD>(wparam)))
-      self->_RefreshAsyncUI(static_cast<DWORD>(wparam));
+  if (self && message == WM_TIMER && wparam == kReconnectTimer) {
+    KillTimer(window, kReconnectTimer);
+    if (!self->m_client.Echo())
+      self->_Reconnect();
     return 0;
   }
-  if (self && message == WM_TIMER && wparam == WM_WEASEL_ASYNC_CLIENT) {
-    KillTimer(window, WM_WEASEL_ASYNC_CLIENT);
-    auto session = self->_asyncRetrySession;
-    self->_asyncRetrySession = 0;
-    self->_RefreshAsyncUI(session);
+  if (self && message == WM_WEASEL_ASYNC_CLIENT) {
+    if (self->m_client.IsSession(static_cast<DWORD>(wparam))) {
+      if (self->_pendingAsyncEdits->retry)
+        KillTimer(window, self->_asyncGeneration);
+      self->_pendingAsyncEdits->NewNotification();
+      self->_RefreshAsyncUI(static_cast<DWORD>(wparam));
+    }
+    return 0;
+  }
+  if (self && message == kResumeAsync && wparam == self->_asyncGeneration) {
+    self->_pendingAsyncEdits->resume_posted = false;
+    auto session = std::exchange(self->_pendingAsyncEdits->deferred, 0);
+    if (session)
+      self->_RefreshAsyncUI(session);
+    return 0;
+  }
+  if (self && message == WM_TIMER && wparam == self->_asyncGeneration) {
+    KillTimer(window, wparam);
+    auto session = std::exchange(self->_pendingAsyncEdits->retry, 0);
+    if (session)
+      self->_RefreshAsyncUI(session);
     return 0;
   }
   if (message == WM_NCDESTROY)
@@ -126,25 +195,53 @@ LRESULT CALLBACK WeaselTSF::_AsyncWindowProc(HWND window,
   return DefWindowProc(window, message, wparam, lparam);
 }
 
+void WeaselTSF::_ResumeDeferredRefresh() {
+  auto& state = *_pendingAsyncEdits;
+  if (!_asyncWindow || !state.ShouldResume(_pendingKeyEdits->Pending()))
+    return;
+  // Never request another TSF lock from inside the just-completed edit.
+  state.resume_posted =
+      !!PostMessage(_asyncWindow, kResumeAsync, _asyncGeneration, 0);
+  if (!state.resume_posted)
+    _RetryAsyncRefresh(std::exchange(state.deferred, 0), _pendingAsyncEdits);
+}
+
+void WeaselTSF::_RetryAsyncRefresh(
+    DWORD session,
+    const std::shared_ptr<weasel::PendingEditState>& state) {
+  if (state != _pendingAsyncEdits || !_asyncWindow || !_hasFocus ||
+      !m_client.IsSession(session))
+    return;
+  const auto delay = state->RetryDelay(session);
+  if (delay && !SetTimer(_asyncWindow, _asyncGeneration, delay, nullptr)) {
+    state->retry = 0;
+    LOG(WARNING) << "Cannot schedule async edit retry: " << GetLastError();
+  }
+}
+
 void WeaselTSF::_RefreshAsyncUI(DWORD session) {
   const auto action = weasel::PlanAsyncRefresh(
       _hasFocus && _pTextEditSinkContext && m_client.IsSession(session) &&
+          (!_pEditSessionContext ||
+           _pEditSessionContext == _pTextEditSinkContext) &&
           !_pendingAsyncEdits->count,
-      _pendingKeyEdits->count || _normalEditDepth || _asyncRefreshing,
+      _pendingKeyEdits->Pending() || _pendingAsyncEdits->refreshing,
       _status.composing);
   if (action == weasel::AsyncRefreshAction::Ignore)
     return;
   if (action == weasel::AsyncRefreshAction::Defer) {
-    _asyncRetrySession = session;
-    SetTimer(_asyncWindow, WM_WEASEL_ASYNC_CLIENT, 10, nullptr);
+    _pendingAsyncEdits->deferred = session;
     return;
   }
-  com_ptr<ITfEditSession> edit;
-  edit.Attach(new AsyncRefreshEditSession(this, _pTextEditSinkContext, session,
-                                          _pendingAsyncEdits));
+  const auto context = _pTextEditSinkContext;
+  com_ptr<AsyncRefreshEditSession> edit;
+  edit.Attach(
+      new AsyncRefreshEditSession(this, context, session, _pendingAsyncEdits));
   HRESULT result = E_FAIL;
-  _pTextEditSinkContext->RequestEditSession(
+  HRESULT hr = context->RequestEditSession(
       _tfClientId, edit, TF_ES_ASYNC | TF_ES_READWRITE, &result);
+  if (FAILED(hr) || FAILED(result))
+    edit->Cancel();
 }
 
 HRESULT WeaselTSF::_ApplyAsyncUI(
@@ -152,27 +249,50 @@ HRESULT WeaselTSF::_ApplyAsyncUI(
     ITfContext* edit_context,
     DWORD session,
     const std::shared_ptr<weasel::PendingEditState>& state) {
+  const auto current = [&] {
+    return state == _pendingAsyncEdits && _hasFocus && _pThreadMgr &&
+           edit_context == _pTextEditSinkContext &&
+           (!_pEditSessionContext || edit_context == _pEditSessionContext) &&
+           m_client.IsSession(session);
+  };
   const auto action = weasel::PlanAsyncRefresh(
-      state == _pendingAsyncEdits && _hasFocus &&
-          edit_context == _pTextEditSinkContext && m_client.IsSession(session),
-      _pendingKeyEdits->count || _normalEditDepth || _asyncRefreshing,
+      current(), _pendingKeyEdits->Pending() || state->refreshing,
       _status.composing);
   if (action == weasel::AsyncRefreshAction::Ignore)
     return S_OK;
   if (action == weasel::AsyncRefreshAction::Defer) {
-    _asyncRetrySession = session;
-    SetTimer(_asyncWindow, WM_WEASEL_ASYNC_CLIENT, 10, nullptr);
+    state->deferred = session;
     return S_OK;
   }
+  // GetFocus, the language bar and edit helpers can reenter the text service.
+  // Their caller must not publish old data after a context switch or new key.
+  state->refreshing = true;
+  struct RefreshScope {
+    WeaselTSF* service;
+    weasel::PendingEditState& state;
+    ~RefreshScope() {
+      state.refreshing = false;
+      service->_ResumeDeferredRefresh();
+    }
+  } refresh_scope{this, *state};
+  const auto thread_mgr = _pThreadMgr;
   com_ptr<ITfDocumentMgr> document;
   com_ptr<ITfContext> focused;
-  if (!_pThreadMgr || FAILED(_pThreadMgr->GetFocus(&document)) || !document ||
-      FAILED(document->GetTop(&focused)) || focused.p != edit_context)
+  if (FAILED(thread_mgr->GetFocus(&document)) || !document || !current() ||
+      FAILED(document->GetTop(&focused)) || focused.p != edit_context ||
+      !current())
     return S_OK;
+  if (_pendingKeyEdits->Pending()) {
+    state->deferred = session;
+    return S_OK;
+  }
+  const auto revision = _pendingKeyEdits->revision();
+  const auto unchanged = [&] {
+    return current() && _pendingKeyEdits->revision() == revision;
+  };
   // Pull after the edit lock is granted. No candidate snapshot can outlive a
   // pending TSF edit session or overwrite a newer key's response buffer.
-  _asyncRefreshing = true;
-  if (m_client.RefreshContext()) {
+  if (_status.composing && m_client.RefreshContext() && unchanged()) {
     auto context = std::make_shared<weasel::Context>();
     weasel::Status status;
     weasel::Config config;
@@ -181,88 +301,102 @@ HRESULT WeaselTSF::_ApplyAsyncUI(
     if (m_client.GetResponseData(std::ref(parser)) && status.composing) {
       _status = status;
       _UpdateLanguageBar(status);
+      if (!unchanged())
+        return S_OK;
       _pendingUIContext = context;
       _pendingUIStatus = status;
       _hasPendingUI = true;
       if (config.inline_preedit && _IsComposing())
         _ShowInlinePreedit(edit_context, context, ec);
-      _UpdateCompositionWindow(edit_context, ec);
+      if (unchanged())
+        _UpdateCompositionWindow(edit_context, ec);
       // Candidate text is also available to TSF UI-less hosts immediately.
-      _FlushPendingUI();
+      if (unchanged())
+        _FlushPendingUI();
     }
   }
-  _asyncRefreshing = false;
   return S_OK;
 }
 
 STDMETHODIMP WeaselTSF::DoEditSession(TfEditCookie ec) {
-  struct NormalEditScope {
-    explicit NormalEditScope(unsigned int& depth) : depth(depth) { ++depth; }
-    ~NormalEditScope() { --depth; }
-    unsigned int& depth;
-  } normal_edit(_normalEditDepth);
-  // get commit string from server
+  const auto queue = _pendingKeyEdits;
+  queue->Drain(
+      [&](std::wstring& response) { _ApplyKeyResponse(ec, response); });
+  _ResumeDeferredRefresh();
+  return S_OK;
+}
+
+void WeaselTSF::_ApplyKeyResponse(TfEditCookie ec, std::wstring& response) {
+  // Never pair an old write cookie with a context installed via a nested
+  // focus/key callback. The queue identity also distinguishes focus returning
+  // to the very same ITfContext pointer.
+  const auto queue = _pendingKeyEdits;
+  const auto edit_context = _pEditSessionContext;
+  const auto current = [&] {
+    return queue == _pendingKeyEdits && edit_context == _pEditSessionContext &&
+           _pThreadMgr;
+  };
   std::wstring commit;
   weasel::Config config;
   auto context = std::make_shared<weasel::Context>();
   weasel::ResponseParser parser(&commit, context.get(), &_status, &config,
                                 &_cand->style());
 
-  bool ok = m_client.GetResponseData(std::ref(parser));
+  if (!current() ||
+      !parser(response.data(), static_cast<UINT>(response.size())))
+    return;
 
   _UpdateLanguageBar(_status);
+  if (!current())
+    return;
 
   bool compositionEnded = false;
-  if (ok && _status.composing) {
+  if (_status.composing) {
     _pendingUIContext = context;
     _pendingUIStatus = _status;
     _hasPendingUI = true;
+  } else {
+    _hasPendingUI = false;
+    _pendingUIContext.reset();
   }
-  if (ok) {
-    compositionEnded = false;
-    if (!commit.empty()) {
-      // For auto-selecting, commit and preedit can both exist.
-      // Commit the old TSF composition. If Rime immediately has a new
-      // preedit (top-word input), _EndComposition() drops the local pointer
-      // synchronously, so the following state check starts a new TSF
-      // composition instead of observing the old one.
-      if (!_IsComposing()) {
-        _StartComposition(_pEditSessionContext,
-                          _fCUASWorkaroundEnabled && !config.inline_preedit,
-                          ec);
-      }
-      _InsertText(_pEditSessionContext, commit, ec);
-      // Keep the candidate UI alive while the replacement composition is
-      // being created; otherwise the key-down path destroys the old window
-      // and the new one cannot be positioned until key-up.
-      _EndComposition(_pEditSessionContext, false, !_status.composing, ec);
-      compositionEnded = true;
-      _committed = TRUE;
-    } else {
-      _committed = FALSE;
-    }
-    if (_status.composing && (compositionEnded || !_IsComposing())) {
-      _StartComposition(_pEditSessionContext,
+  if (!commit.empty()) {
+    // Auto-selection can commit the old composition and immediately start a
+    // replacement preedit. Keep its candidate window alive across the switch.
+    if (!_IsComposing()) {
+      _StartComposition(edit_context,
                         _fCUASWorkaroundEnabled && !config.inline_preedit, ec);
-    } else if (!_status.composing && _IsComposing()) {
-      _EndComposition(_pEditSessionContext, true, true, ec);
+      if (!current())
+        return;
     }
-    if (_IsComposing() && config.inline_preedit) {
-      _ShowInlinePreedit(_pEditSessionContext, context, ec);
-    }
+    _InsertText(edit_context, commit, ec);
+    if (!current())
+      return;
+    _EndComposition(edit_context, false, !_status.composing, ec);
+    if (!current())
+      return;
+    compositionEnded = true;
+    _committed = TRUE;
+  } else {
+    _committed = FALSE;
   }
+  if (_status.composing && (compositionEnded || !_IsComposing())) {
+    _StartComposition(edit_context,
+                      _fCUASWorkaroundEnabled && !config.inline_preedit, ec);
+  } else if (!_status.composing && _IsComposing()) {
+    _EndComposition(edit_context, true, true, ec);
+  }
+  if (current() && _IsComposing() && config.inline_preedit)
+    _ShowInlinePreedit(edit_context, context, ec);
 
   // For a normal update, position the panel before publishing new candidates.
   // After a commit, the replacement composition's extent session flushes the
   // pending UI from _SetCompositionPosition().
-  if (ok && _IsComposing() && !compositionEnded)
-    _UpdateCompositionWindow(_pEditSessionContext, ec);
+  if (current() && _IsComposing() && !compositionEnded)
+    _UpdateCompositionWindow(edit_context, ec);
 
   // Wait for the current composition's real text extent before painting new
   // candidates. This avoids one frame at the previous caret position.
-  if (!(_status.composing && _IsComposing())) {
+  if (current() && !(_status.composing && _IsComposing())) {
     _UpdateUI(*context, _status);
   }
-
-  return TRUE;
 }
