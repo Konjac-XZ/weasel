@@ -38,6 +38,20 @@ namespace rime {
 
 namespace {
 
+// These public property names predate the metrics switch and, unlike names
+// beginning with an underscore, survive schema changes on the same context.
+void clear_sentence_diagnostics(Context* context) {
+  if (context->properties().empty())
+    return;
+  for (const auto* key : {"sentence_search_metrics", "sentence_word_graph_profile",
+                          "sentence_reference_score", "sentence_reference_details",
+                          "sentence_candidate_details"}) {
+    auto it = context->properties().find(key);
+    if (it != context->properties().end() && !it->second.empty())
+      context->set_property(key, "");
+  }
+}
+
 struct SyllabifyTask {
   const Code& code;
   const SyllableGraph& graph;
@@ -186,6 +200,7 @@ ScriptTranslator::ScriptTranslator(const Ticket& ticket)
     : Translator(ticket), Memory(ticket), TranslatorOptions(ticket) {
   if (!engine_)
     return;
+  clear_sentence_diagnostics(engine_->context());
   if (Config* config = engine_->schema()->config()) {
     config->GetInt(name_space_ + "/spelling_hints", &spelling_hints_);
     config->GetInt(name_space_ + "/max_word_length", &max_word_length_);
@@ -222,6 +237,7 @@ ScriptTranslator::ScriptTranslator(const Ticket& ticket)
     config->GetDouble(name_space_ + "/sentence_diversity", &sentence_search_.diversity);
     config->GetDouble(name_space_ + "/sentence_diversity_window", &sentence_search_.diversity_window);
     config->GetBool(name_space_ + "/sentence_query_cache", &sentence_search_.cache_queries);
+    config->GetBool(name_space_ + "/sentence_metrics", &sentence_search_.metrics);
     config->GetBool(name_space_ + "/sentence_profile", &sentence_search_.profile);
     // YAML doubles may contain NaN/Inf. They cannot be allowed into ordering
     // comparators or the suffix bound, where they can suppress every sentence.
@@ -255,6 +271,13 @@ an<Translation> ScriptTranslator::Query(const string& input,
     return nullptr;
   if (!segment.HasAnyTagIn(tags_))
     return nullptr;
+  // A reliable dictionary phrase or a shorter input may skip graph search
+  // altogether. Do not leave the preceding query's counters or reference
+  // details attached to it. Ordinary input publishes no properties.
+  if (published_sentence_diagnostics_) {
+    published_sentence_diagnostics_ = false;
+    clear_sentence_diagnostics(engine_->context());
+  }
   DLOG(INFO) << "input = '" << input << "', [" << segment.start << ", "
              << segment.end << ")";
 
@@ -287,6 +310,7 @@ int ScriptTranslator::core_word_length() const {
 }
 
 void ScriptTranslator::SetWordGraphProfile(const string& value) {
+  published_sentence_diagnostics_ = true;
   engine_->context()->set_property("sentence_word_graph_profile", value);
 }
 
@@ -295,19 +319,25 @@ void ScriptTranslator::DiagnoseSentenceGraph(const WordGraph& graph,
                                             const deque<an<Sentence>>& sentences,
                                             double word_graph_ms, double poet_ms) {
   auto* context = engine_->context();
-  string metrics = poet_->search_metrics();
-  if (word_graph_ms >= 0) {
-    metrics.pop_back();
-    if (metrics.size() > 1) metrics += ',';
-    metrics += "\"word_graph_ms\":" + std::to_string(word_graph_ms) +
-               ",\"poet_call_ms\":" + std::to_string(poet_ms);
-    string details = context->get_property("sentence_word_graph_profile");
-    if (!details.empty()) metrics += ',' + details;
-    metrics += '}';
+  if (sentence_search_.metrics || sentence_search_.profile) {
+    string metrics = poet_->search_metrics();
+    if (word_graph_ms >= 0) {
+      metrics.pop_back();
+      if (metrics.size() > 1) metrics += ',';
+      metrics += "\"word_graph_ms\":" + std::to_string(word_graph_ms) +
+                 ",\"poet_call_ms\":" + std::to_string(poet_ms);
+      string details = context->get_property("sentence_word_graph_profile");
+      if (!details.empty()) metrics += ',' + details;
+      metrics += '}';
+    }
+    published_sentence_diagnostics_ = true;
+    context->set_property("sentence_search_metrics", metrics);
   }
-  context->set_property("sentence_search_metrics", metrics);
-  string reference = context->get_property("sentence_diagnostic_reference");
+  // An explicitly supplied reference is independent of the counters switch.
+  static const string kReference = "sentence_diagnostic_reference";
+  string reference = context->get_property(kReference);
   if (reference.empty()) return;
+  published_sentence_diagnostics_ = true;
   const auto preceding = GetPrecedingText(start);
   double score = poet_->ReferenceScore(graph, length, preceding, reference, sentence_search_);
   context->set_property("sentence_reference_score", std::to_string(score));

@@ -40,6 +40,7 @@ struct SentenceSearchOptions {
   double diversity_window = 12.0;
   bool cache_queries = false;
   bool profile = false;
+  bool metrics = false;
 };
 
 class Poet {

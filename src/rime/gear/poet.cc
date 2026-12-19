@@ -9,12 +9,15 @@
 #include <algorithm>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <queue>
 #include <set>
 #include <sstream>
+#include <string_view>
 #include <iomanip>
 #include <utf8.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <chrono>
 #include <rime/candidate.h>
 #include <rime/config.h>
@@ -571,6 +574,9 @@ deque<an<Sentence>> Poet::MakePackedSentences(
   SentenceGrammarCache query_cache;
   auto root = layers[0].emplace(Key{"", ""}, Node{0, "", "", 0, unavailable, {}});
   Node* initial = &root.first->second;
+  // There is no context to score after the final edge. Its entry, weight
+  // (including the rear grammar score) and order remain on the incoming arc.
+  Node terminal{total_length, "", "", unavailable, 0, {}};
   size_t expanded_states = 0;
   size_t created = 1, arcs = 0;
   for (const auto& sv : graph) {
@@ -597,7 +603,9 @@ deque<an<Sentence>> Poet::MakePackedSentences(
     for (const auto& ev : sv.second) {
       if (ev.first <= sv.first || ev.first > total_length ||
           (sv.first == 0 && ev.first == total_length)) continue;
-      groups.push_back({static_cast<size_t>(ev.first), &layers[ev.first], &ev.second});
+      groups.push_back({static_cast<size_t>(ev.first),
+                        ev.first == total_length ? nullptr : &layers[ev.first],
+                        &ev.second});
       arc_capacity += ev.second.size();
     }
     // Nodes outside the active budget retain incoming arcs but no outgoing
@@ -613,6 +621,11 @@ deque<an<Sentence>> Poet::MakePackedSentences(
           const double weight = EvaluateEdge(context, *entry, group.end == total_length, options,
                                              options.cache_queries ? &query_cache : nullptr);
           if (options.profile) edge_ms += ms(edge_begin, tick());
+          if (!group.targets) {
+            source->arcs.push_back({&terminal, entry.get(), weight});
+            ++arcs;
+            continue;
+          }
           Key key = options.character_context
               ? Key{"", LastCharacters(context + entry->text)}
               : Key{source->last, entry->text};
@@ -653,8 +666,42 @@ deque<an<Sentence>> Poet::MakePackedSentences(
     std::shared_ptr<const Path> parent;
     double score, bound;
     size_t serial;
+    mutable size_t text_hash = 0;
   };
   using PathPtr = std::shared_ptr<const Path>;
+  struct PrefixHash {
+    size_t operator()(const PathPtr& path) const {
+      return path->text_hash ^ std::hash<Node*>()(path->node);
+    }
+  };
+  struct SamePrefix {
+    bool operator()(const PathPtr& a, const PathPtr& b) const {
+      if (a->node != b->node || a->text_hash != b->text_hash)
+        return false;
+      // Compare bytes across word boundaries. Hash matches alone cannot
+      // establish that differently segmented prefixes spell the same text.
+      auto refill = [](const Path*& p, std::string_view& text) {
+        while (text.empty() && p->arc) {
+          text = p->arc->entry->text;
+          p = p->parent.get();
+        }
+      };
+      auto* left = a.get();
+      auto* right = b.get();
+      std::string_view x, y;
+      for (;;) {
+        refill(left, x);
+        refill(right, y);
+        if (x.empty() || y.empty())
+          return x.empty() && y.empty();
+        const size_t n = (std::min)(x.size(), y.size());
+        if (x.substr(x.size() - n) != y.substr(y.size() - n))
+          return false;
+        x.remove_suffix(n);
+        y.remove_suffix(n);
+      }
+    }
+  };
   auto less = [](const PathPtr& a, const PathPtr& b) {
     if (a->bound != b->bound) return a->bound < b->bound;
     // Equal bounds are common with flat dictionary/grammar weights. Expand
@@ -673,14 +720,20 @@ deque<an<Sentence>> Poet::MakePackedSentences(
       ? static_cast<size_t>(options.pool_budget)
       : (std::min)(count, static_cast<size_t>(options.pool_budget));
   int expansions = 0;
-  size_t duplicate_paths = 0, queue_peak = 1;
+  size_t duplicate_paths = 0, pruned_prefixes = 0, queue_peak = 1;
+  // Ordinary searches need no prefix index. Start retaining paths only once
+  // several segmentations have competed for the same complete text.
+  constexpr size_t kDuplicateThreshold = 4;
+  std::optional<std::unordered_set<PathPtr, PrefixHash, SamePrefix>> prefixes;
+  vector<const Path*> pieces;
   while (!agenda.empty() && pool.size() < target_pool_size
          && expansions < options.expansion_budget) {
     ++expansions;
     auto path = agenda.top(); agenda.pop();
     if (path->node->pos == total_length) {
-      vector<PathPtr> pieces;
-      for (auto p = path; p->arc; p = p->parent) pieces.push_back(p);
+      pieces.clear();
+      for (auto p = path.get(); p->arc; p = p->parent.get())
+        pieces.push_back(p);
       string text;
       for (auto p = pieces.rbegin(); p != pieces.rend(); ++p)
         text += (*p)->arc->entry->text;
@@ -690,6 +743,31 @@ deque<an<Sentence>> Poet::MakePackedSentences(
         sentence->Extend(*(*p)->arc->entry, (*p)->node->pos, (*p)->score);
       pool.push_back(sentence);
       continue;
+    }
+    if (duplicate_paths >= kDuplicateThreshold) {
+      if (!prefixes)
+        prefixes.emplace();
+      // Compute the rolling hash on pop, including ancestors queued before
+      // activation. Zero simply means that the hash may need recomputing.
+      pieces.clear();
+      auto p = path.get();
+      while (p->arc && !p->text_hash) {
+        pieces.push_back(p);
+        p = p->parent.get();
+      }
+      size_t hash = p->text_hash;
+      for (auto it = pieces.rbegin(); it != pieces.rend(); ++it) {
+        for (unsigned char c : (*it)->arc->entry->text)
+          hash = hash * 31 + c;
+        (*it)->text_hash = hash;
+      }
+      // Equal nodes have identical continuations. Appending any one of
+      // them adds the same deviation to both bounds. The first prefix
+      // popped wins even on ties (earlier enqueue of every continuation).
+      if (!prefixes->insert(path).second) {
+        ++pruned_prefixes;
+        continue;
+      }
     }
     for (const auto& arc : path->node->arcs) {
       if (arc.target->suffix == unavailable) continue;
@@ -713,17 +791,20 @@ deque<an<Sentence>> Poet::MakePackedSentences(
   std::stable_sort(pool.begin(), pool.end(), [](const auto& a, const auto& b) {
     return a->weight() > b->weight();
   });
-  std::ostringstream metrics;
-  metrics << "{\"created_nodes\":" << created << ",\"expanded_nodes\":" << expanded_states
-          << ",\"arcs\":" << arcs << ",\"enqueued\":" << serial
-          << ",\"popped\":" << expansions << ",\"queue_peak\":" << queue_peak
-          << ",\"duplicate_complete_paths\":" << duplicate_paths << ",\"pool_size\":" << pool.size()
-          << ",\"grammar_cache_hits\":" << query_cache.hits
-          << ",\"grammar_cache_misses\":" << query_cache.misses
-          << ",\"budget_exhausted\":"
-          << (expansions >= options.expansion_budget && !agenda.empty() &&
-              pool.size() < target_pool_size ? "true" : "false") << '}';
-  search_metrics_ = metrics.str();
+  if (options.metrics || options.profile) {
+    std::ostringstream metrics;
+    metrics << "{\"created_nodes\":" << created + 1 << ",\"expanded_nodes\":" << expanded_states
+            << ",\"arcs\":" << arcs << ",\"enqueued\":" << serial
+            << ",\"popped\":" << expansions << ",\"queue_peak\":" << queue_peak
+            << ",\"duplicate_complete_paths\":" << duplicate_paths
+            << ",\"pruned_prefixes\":" << pruned_prefixes << ",\"pool_size\":" << pool.size()
+            << ",\"grammar_cache_hits\":" << query_cache.hits
+            << ",\"grammar_cache_misses\":" << query_cache.misses
+            << ",\"budget_exhausted\":"
+            << (expansions >= options.expansion_budget && !agenda.empty() &&
+                pool.size() < target_pool_size ? "true" : "false") << '}';
+    search_metrics_ = metrics.str();
+  }
   deque<an<Sentence>> result;
   auto finish_profile = [&]() {
     if (!options.profile) return;
@@ -731,6 +812,7 @@ deque<an<Sentence>> Poet::MakePackedSentences(
     // Measure the same container destruction work that would otherwise occur
     // on return. Move construction preserves O(n) queue destruction.
     { auto discarded = std::move(agenda); }
+    prefixes.reset();
     pool.clear(); seen.clear(); query_cache.values.clear(); layers.clear();
     auto after_release = tick();
     search_metrics_.pop_back();

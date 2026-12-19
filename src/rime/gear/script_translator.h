@@ -62,6 +62,7 @@ class ScriptTranslator : public Translator,
  protected:
   int max_homophones_ = 1;
   SentenceSearchOptions sentence_search_;
+  bool published_sentence_diagnostics_ = false;
   int spelling_hints_ = 0;
   int max_word_length_ = 0;
   int core_word_length_ = 0;
