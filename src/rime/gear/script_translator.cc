@@ -9,6 +9,9 @@
 #include <algorithm>
 #include <stack>
 #include <cmath>
+#include <chrono>
+#include <sstream>
+#include <rime/dict/lookup_profile.h>
 #include <boost/algorithm/string/join.hpp>
 #include <boost/range/adaptor/reversed.hpp>
 #include <rime/common.h>
@@ -195,6 +198,48 @@ ScriptTranslator::ScriptTranslator(const Ticket& ticket)
       enable_word_completion_ = enable_completion_;
     }
     config->GetInt(name_space_ + "/max_homophones", &max_homophones_);
+    // Multi-sentence schemas use the validated packed search by default. Keep
+    // the single-sentence path and an explicit legacy opt-out unchanged.
+    sentence_search_.packed_search = max_sentences_ > 1;
+    config->GetBool(name_space_ + "/sentence_packed_search", &sentence_search_.packed_search);
+    sentence_search_.unique_entries = sentence_search_.packed_search;
+    sentence_search_.entry_scale = sentence_search_.packed_search ? 0.75 : 1.0;
+    sentence_search_.word_bonus = sentence_search_.packed_search ? -2.0 : 0.0;
+    if (sentence_search_.packed_search) {
+      // An explicit schema cutoff continues to take precedence.
+      double cutoff;
+      if (!config->GetDouble(name_space_ + "/sentence_cutoff_threshold", &cutoff))
+        sentence_cutoff_threshold_ = 1.0;
+    }
+    config->GetBool(name_space_ + "/sentence_unique_entries", &sentence_search_.unique_entries);
+    config->GetInt(name_space_ + "/sentence_state_budget", &sentence_search_.state_budget);
+    config->GetInt(name_space_ + "/sentence_pool_budget", &sentence_search_.pool_budget);
+    config->GetInt(name_space_ + "/sentence_expansion_budget", &sentence_search_.expansion_budget);
+    config->GetBool(name_space_ + "/sentence_character_context", &sentence_search_.character_context);
+    config->GetDouble(name_space_ + "/sentence_entry_scale", &sentence_search_.entry_scale);
+    config->GetDouble(name_space_ + "/sentence_grammar_scale", &sentence_search_.grammar_scale);
+    config->GetDouble(name_space_ + "/sentence_word_bonus", &sentence_search_.word_bonus);
+    config->GetDouble(name_space_ + "/sentence_diversity", &sentence_search_.diversity);
+    config->GetDouble(name_space_ + "/sentence_diversity_window", &sentence_search_.diversity_window);
+    config->GetBool(name_space_ + "/sentence_query_cache", &sentence_search_.cache_queries);
+    config->GetBool(name_space_ + "/sentence_profile", &sentence_search_.profile);
+    // YAML doubles may contain NaN/Inf. They cannot be allowed into ordering
+    // comparators or the suffix bound, where they can suppress every sentence.
+    auto finite_option = [](double value, double fallback, double low, double high) {
+      return std::isfinite(value) ? std::clamp(value, low, high) : fallback;
+    };
+    sentence_search_.entry_scale = finite_option(sentence_search_.entry_scale,
+        sentence_search_.packed_search ? 0.75 : 1.0, 0, 100);
+    sentence_search_.grammar_scale = finite_option(sentence_search_.grammar_scale, 1.0, 0, 100);
+    sentence_search_.word_bonus = finite_option(sentence_search_.word_bonus,
+        sentence_search_.packed_search ? -2.0 : 0.0, -1000, 1000);
+    sentence_search_.diversity = finite_option(sentence_search_.diversity, 0, 0, 100);
+    sentence_search_.diversity_window = finite_option(sentence_search_.diversity_window, 12, 0, 1000);
+    sentence_cutoff_threshold_ = finite_option(sentence_cutoff_threshold_,
+        sentence_search_.packed_search ? 1.0 : 0.1, 0, 1000);
+    sentence_search_.state_budget = std::clamp(sentence_search_.state_budget, 1, 4096);
+    sentence_search_.pool_budget = std::clamp(sentence_search_.pool_budget, 1, 1000);
+    sentence_search_.expansion_budget = std::clamp(sentence_search_.expansion_budget, 1, 1000000);
     poet_.reset(new Poet(language(), config));
   }
   if (enable_correction_) {
@@ -239,6 +284,41 @@ int ScriptTranslator::core_word_length() const {
     return core_word_length_;
   }
   return (std::min)(core_word_length_, max_word_length_);
+}
+
+void ScriptTranslator::SetWordGraphProfile(const string& value) {
+  engine_->context()->set_property("sentence_word_graph_profile", value);
+}
+
+void ScriptTranslator::DiagnoseSentenceGraph(const WordGraph& graph,
+                                            size_t length, size_t start,
+                                            const deque<an<Sentence>>& sentences,
+                                            double word_graph_ms, double poet_ms) {
+  auto* context = engine_->context();
+  string metrics = poet_->search_metrics();
+  if (word_graph_ms >= 0) {
+    metrics.pop_back();
+    if (metrics.size() > 1) metrics += ',';
+    metrics += "\"word_graph_ms\":" + std::to_string(word_graph_ms) +
+               ",\"poet_call_ms\":" + std::to_string(poet_ms);
+    string details = context->get_property("sentence_word_graph_profile");
+    if (!details.empty()) metrics += ',' + details;
+    metrics += '}';
+  }
+  context->set_property("sentence_search_metrics", metrics);
+  string reference = context->get_property("sentence_diagnostic_reference");
+  if (reference.empty()) return;
+  const auto preceding = GetPrecedingText(start);
+  double score = poet_->ReferenceScore(graph, length, preceding, reference, sentence_search_);
+  context->set_property("sentence_reference_score", std::to_string(score));
+  context->set_property("sentence_reference_details",
+      poet_->ReferenceDetails(graph, length, preceding, reference, sentence_search_));
+  string details = "[";
+  for (const auto& sentence : sentences) {
+    if (details.size() > 1) details += ",";
+    details += poet_->SentenceDetails(*sentence, preceding, sentence_search_);
+  }
+  context->set_property("sentence_candidate_details", details + "]");
 }
 
 static bool exceed_upperlimit(int length, int upper_limit) {
@@ -687,7 +767,12 @@ void ScriptTranslation::EnrollEntries(
       DictEntryList& homophones = entries_by_end_pos[y.first];
       while (homophones.size() < translator_->max_homophones() &&
              !y.second.exhausted()) {
-        homophones.push_back(y.second.Peek());
+        auto entry = y.second.Peek();
+        const bool duplicate = translator_->sentence_search().unique_entries &&
+            std::any_of(homophones.begin(), homophones.end(),
+                        [&](const auto& old) { return old->text == entry->text; });
+        if (!duplicate)
+          homophones.push_back(entry);
         if (!y.second.Next())
           break;
       }
@@ -701,16 +786,49 @@ WordGraph ScriptTranslation::PrepareForMakingSentence(
   const int kMaxSyllablesForUserPhraseQuery = 5;
   const auto& syllable_graph = syllabifier_->syllable_graph();
   WordGraph graph;
+  using Clock = std::chrono::steady_clock;
+  const bool profile = translator_->sentence_search().profile;
+  LookupProfile lookup_profile;
+  struct RestoreProfile {
+    LookupProfile* previous;
+    ~RestoreProfile() { active_lookup_profile = previous; }
+  } restore_profile{active_lookup_profile};
+  if (profile) active_lookup_profile = &lookup_profile;
+  auto now = [&]() { return profile ? Clock::now() : Clock::time_point{}; };
+  auto elapsed = [](Clock::time_point a, Clock::time_point b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+  };
+  double user_lookup = 0, user_enroll = 0, dict_lookup = 0, dict_enroll = 0;
   for (const auto& x : syllable_graph.edges) {
     auto& same_start_pos = graph[x.first];
     if (user_dict) {
-      EnrollEntries(same_start_pos,
-                    user_dict->Lookup(syllable_graph, x.first,
-                                      kMaxSyllablesForUserPhraseQuery));
+      auto start = now();
+      auto result = user_dict->Lookup(syllable_graph, x.first, kMaxSyllablesForUserPhraseQuery);
+      auto found = now();
+      EnrollEntries(same_start_pos, result);
+      if (profile) { user_lookup += elapsed(start, found); user_enroll += elapsed(found, now()); }
     }
     // merge lookup results
-    EnrollEntries(same_start_pos, dict->Lookup(syllable_graph, x.first,
-                                               &translator_->blacklist()));
+    auto start = now();
+    auto result = dict->Lookup(syllable_graph, x.first, &translator_->blacklist());
+    auto found = now();
+    EnrollEntries(same_start_pos, result);
+    if (profile) { dict_lookup += elapsed(start, found); dict_enroll += elapsed(found, now()); }
+  }
+  if (profile) {
+    std::ostringstream out;
+    out << "\"system_lookup_ms\":" << dict_lookup << ",\"system_enroll_ms\":" << dict_enroll
+        << ",\"user_lookup_ms\":" << user_lookup << ",\"user_enroll_ms\":" << user_enroll
+        << ",\"table_query_ms\":" << lookup_profile.table_query_ms
+        << ",\"lookup_result_copy_ms\":" << lookup_profile.result_copy_ms
+        << ",\"lookup_sort_filter_ms\":" << lookup_profile.sort_filter_ms
+        << ",\"query_state_copy_ms\":" << lookup_profile.query_state_copy_ms
+        << ",\"query_state_push_ms\":" << lookup_profile.query_state_push_ms
+        << ",\"query_access_ms\":" << lookup_profile.query_access_ms
+        << ",\"query_states\":" << lookup_profile.query_states
+        << ",\"query_access_calls\":" << lookup_profile.access_calls
+        << ",\"query_access_hits\":" << lookup_profile.access_hits;
+    translator_->SetWordGraphProfile(out.str());
   }
   return graph;
 }
@@ -719,11 +837,20 @@ deque<an<Sentence>> ScriptTranslation::MakeSentences(
     Dictionary* dict,
     UserDictionary* user_dict) {
   const auto& syllable_graph = syllabifier_->syllable_graph();
+  using ProfileClock = std::chrono::steady_clock;
+  const bool profile = translator_->sentence_search().profile;
+  auto before_graph = profile ? ProfileClock::now() : ProfileClock::time_point{};
   WordGraph graph = PrepareForMakingSentence(dict, user_dict);
+  auto after_graph = profile ? ProfileClock::now() : ProfileClock::time_point{};
   auto sentences =
       poet_->MakeSentences(graph, syllable_graph.interpreted_length,
                            translator_->GetPrecedingText(start_),
-                           max_sentences_, sentence_cutoff_threshold_);
+                           max_sentences_, sentence_cutoff_threshold_,
+                           translator_->sentence_search());
+  auto after_poet = profile ? ProfileClock::now() : ProfileClock::time_point{};
+  translator_->DiagnoseSentenceGraph(graph, syllable_graph.interpreted_length, start_, sentences,
+      profile ? std::chrono::duration<double, std::milli>(after_graph - before_graph).count() : -1,
+      profile ? std::chrono::duration<double, std::milli>(after_poet - after_graph).count() : -1);
   for (auto& sentence : sentences) {
     sentence->Offset(start_);
     sentence->set_syllabifier(syllabifier_);

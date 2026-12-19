@@ -12,6 +12,7 @@
 #include <rime/translator.h>
 #include <rime/algo/algebra.h>
 #include <rime/gear/memory.h>
+#include <rime/gear/poet.h>
 #include <rime/gear/translator_commons.h>
 
 namespace rime {
@@ -47,6 +48,11 @@ class ScriptTranslator : public Translator,
 
   // options
   int max_homophones() const { return max_homophones_; }
+  const SentenceSearchOptions& sentence_search() const { return sentence_search_; }
+  void SetWordGraphProfile(const string& value);
+  void DiagnoseSentenceGraph(const WordGraph& graph, size_t length, size_t start,
+                            const deque<an<Sentence>>& sentences,
+                            double word_graph_ms = -1, double poet_ms = -1);
   int spelling_hints() const { return spelling_hints_; }
   bool always_show_comments() const { return always_show_comments_; }
   bool enable_word_completion() const { return enable_word_completion_; }
@@ -55,6 +61,7 @@ class ScriptTranslator : public Translator,
 
  protected:
   int max_homophones_ = 1;
+  SentenceSearchOptions sentence_search_;
   int spelling_hints_ = 0;
   int max_word_length_ = 0;
   int core_word_length_ = 0;
