@@ -13,8 +13,11 @@
 #include <rime/service.h>
 #include <rime/ticket.h>
 #include <utility>
+#include <chrono>
+#include <rime/dict/lookup_profile.h>
 
 namespace rime {
+thread_local LookupProfile* active_lookup_profile = nullptr;
 
 namespace dictionary {
 
@@ -242,7 +245,16 @@ static void lookup_table(Table* table,
                          bool predict_word,
                          double initial_credibility) {
   TableQueryResult result;
-  if (!table->Query(syllable_graph, start_pos, &result)) {
+  using Clock = std::chrono::steady_clock;
+  auto* profile = active_lookup_profile;
+  auto start = profile ? Clock::now() : Clock::time_point{};
+  bool found = table->Query(syllable_graph, start_pos, &result);
+  auto after_query = profile ? Clock::now() : Clock::time_point{};
+  if (profile) {
+    profile->table_query_ms += std::chrono::duration<double, std::milli>(after_query - start).count();
+    ++profile->table_queries;
+  }
+  if (!found) {
     return;
   }
   // copy result
@@ -266,6 +278,7 @@ static void lookup_table(Table* table,
       }
     }
   }
+  if (profile) profile->result_copy_ms += std::chrono::duration<double, std::milli>(Clock::now() - after_query).count();
 }
 
 an<DictEntryCollector> Dictionary::Lookup(const SyllableGraph& syllable_graph,
@@ -285,6 +298,8 @@ an<DictEntryCollector> Dictionary::Lookup(const SyllableGraph& syllable_graph,
   if (collector->empty())
     return nullptr;
   // for each group of equal code length, sort it and filter words
+  auto* profile = active_lookup_profile;
+  auto before_sort = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   for (auto& v : *collector) {
     v.second.Sort();
     if (blacklist && !blacklist->empty()) {
@@ -293,6 +308,7 @@ an<DictEntryCollector> Dictionary::Lookup(const SyllableGraph& syllable_graph,
       });
     }
   }
+  if (profile) profile->sort_filter_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - before_sort).count();
   return collector;
 }
 

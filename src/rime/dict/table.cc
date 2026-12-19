@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <queue>
 #include <utility>
+#include <chrono>
+#include <rime/dict/lookup_profile.h>
 #include <rime/common.h>
 #include <rime/algo/syllabifier.h>
 #include <rime/dict/table.h>
@@ -214,6 +216,44 @@ TableAccessor TableQuery::Access(SyllableId syllable_id,
     return TableAccessor(index_code_, lv4_index_, credibility, quality_len);
   }
   return TableAccessor();
+}
+
+TableAccessor TableQuery::AccessAndAdvance(SyllableId syllable_id,
+    double credibility, double quality_len, size_t last_pos,
+    bool allow_advance, bool* advanced) {
+  *advanced = false;
+  auto visit = [&](const auto* node) -> TableAccessor {
+    TableAccessor accessor;
+    if (node->entries.size) {
+      accessor = TableAccessor(add_syllable(index_code_, syllable_id), &node->entries,
+                               credibility_sum() + credibility,
+                               quality_len_sum() + quality_len);
+    }
+    if (allow_advance && node->next_level) {
+      if (level_ == 0) lv2_index_ = &node->next_level->trunk();
+      else if (level_ == 1) lv3_index_ = &node->next_level->trunk();
+      else lv4_index_ = &node->next_level->tail();
+      ++level_;
+      index_code_.push_back(syllable_id);
+      credibility_.push_back(credibility_sum() + credibility);
+      quality_len_.push_back(quality_len_sum() + quality_len);
+      last_pos_.push_back(last_pos);
+      *advanced = true;
+    }
+    return accessor;
+  };
+  if (level_ == 0) {
+    if (!lv1_index_ || syllable_id < 0 ||
+        syllable_id >= static_cast<SyllableId>(lv1_index_->size)) return {};
+    return visit(&lv1_index_->at[syllable_id]);
+  }
+  if (level_ == 1 || level_ == 2) {
+    auto* index = level_ == 1 ? lv2_index_ : lv3_index_;
+    if (!index) return {};
+    auto* node = find_node(index->begin(), index->end(), syllable_id);
+    return node == index->end() ? TableAccessor{} : visit(node);
+  }
+  return {};
 }
 
 // string Table::GetString_v1(const table::StringType& x) {
@@ -574,6 +614,8 @@ bool Table::Query(const SyllableGraph& syll_graph,
   if (!result || !index_ || start_pos >= syll_graph.interpreted_length)
     return false;
   result->clear();
+  using Clock = std::chrono::steady_clock;
+  auto* profile = active_lookup_profile;
   std::queue<pair<size_t, TableQuery>> q;
   TableQuery initial_state(index_);
   q.push({start_pos, initial_state});
@@ -581,6 +623,7 @@ bool Table::Query(const SyllableGraph& syll_graph,
     size_t current_pos = q.front().first;
     TableQuery query(q.front().second);
     q.pop();
+    if (profile) ++profile->query_states;
     auto index = syll_graph.indices.find(current_pos);
     if (index == syll_graph.indices.end()) {
       continue;
@@ -612,14 +655,14 @@ bool Table::Query(const SyllableGraph& syll_graph,
         bool is_normal_spelling = props->type == kNormalSpelling;
         double delta_quality_len =
             (is_normal_spelling ? 1.0 : 0.0) * (end_pos - current_pos);
-        TableAccessor accessor =
-            query.Access(syll_id, next_credibility, delta_quality_len);
+        bool advanced = false;
+        TableAccessor accessor = query.AccessAndAdvance(syll_id, next_credibility,
+            delta_quality_len, current_pos, end_pos < syll_graph.interpreted_length, &advanced);
+        if (profile) { ++profile->access_calls; profile->access_hits += !accessor.exhausted(); }
         if (!accessor.exhausted()) {
           (*result)[end_pos].push_back(accessor);
         }
-        if (end_pos < syll_graph.interpreted_length &&
-            query.Advance(syll_id, next_credibility, delta_quality_len,
-                          current_pos)) {
+        if (advanced) {
           q.push({end_pos, query});
           query.Backdate();
         }

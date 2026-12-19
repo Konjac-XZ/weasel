@@ -149,6 +149,10 @@ class TableQuery {
   TableAccessor Access(SyllableId syllable_id,
                        double credibility = 0.0,
                        double quality_len = 0.0) const;
+  // Same observable nonempty accessor and state as Access followed by Advance.
+  TableAccessor AccessAndAdvance(SyllableId syllable_id, double credibility,
+                                double quality_len, size_t last_pos,
+                                bool allow_advance, bool* advanced);
 
   // down to next level
   bool Advance(SyllableId syllable_id,
