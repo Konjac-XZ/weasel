@@ -457,10 +457,19 @@ void serialize(Archive& ar, weasel::UIStyle& s, const unsigned int version) {
   ar & s.click_to_capture;
   ar & s.label_text_format;
   // layout
-  ar & s.layout_type;
+  // The legacy client only understands layout values 0..4. Its layout
+  // factory cannot handle the new fullscreen vertical-text value (5).
+  auto layout_type = s.layout_type;
+  if (Archive::is_saving::value &&
+      layout_type == weasel::UIStyle::LAYOUT_VERTICAL_TEXT_FULLSCREEN)
+    layout_type = weasel::UIStyle::LAYOUT_VERTICAL_TEXT;
+  ar & layout_type;
+  if (Archive::is_loading::value)
+    s.layout_type = layout_type;
   ar & s.vertical_text_left_to_right;
   ar & s.vertical_text_with_wrap;
-  ar & s.vertical_right_to_left;
+  // Keep the 0.17.4 archive layout stable: upgraded servers also serve TSF
+  // DLLs still loaded in older applications. New fields use style_ext instead.
   ar & s.paging_on_scroll;
   ar & s.min_width;
   ar & s.max_width;

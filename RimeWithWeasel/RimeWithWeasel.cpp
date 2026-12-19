@@ -917,6 +917,14 @@ bool RimeWithWeaselHandler::_Respond(WeaselSessionId ipc_id, EatLine eat) {
 
     actions.push_back("style");
     body.append(L"style=").append(ss.str()).append(L"\n");
+    // Legacy clients ignore unknown actions; never insert fields into their
+    // unversioned Boost archive. New clients read extensions separately.
+    actions.push_back("style_ext");
+    body.append(L"style_ext.vertical_right_to_left=")
+        .append(session_status.style.vertical_right_to_left ? L"1\n" : L"0\n");
+    body.append(L"style_ext.layout_type=")
+        .append(std::to_wstring(session_status.style.layout_type))
+        .append(L"\n");
     session_status.__synced = true;
   }
 

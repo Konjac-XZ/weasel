@@ -29,6 +29,11 @@ struct ResponseParser {
 
   // 處理一行回應文本
   void Feed(const std::wstring& line);
+  void SetError() { failed_ = true; }
+
+ private:
+  bool Parse(LPWSTR buffer, UINT length);
+  bool failed_ = false;
 };
 
 }  // namespace weasel

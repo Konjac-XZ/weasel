@@ -5,13 +5,24 @@
 namespace weasel {
 
 template <typename T>
-void TryDeserialize(boost::archive::text_wiarchive& ia, T& t) {
+bool TryDeserialize(const std::wstring& value, T& target) {
   try {
-    ia >> t;
+    std::wstringstream stream(value);
+    boost::archive::text_wiarchive archive(stream);
+    T parsed;
+    archive >> parsed;
+    stream >> std::ws;
+    if (!stream.eof()) {
+      OutputDebugStringA("Weasel IPC archive rejected: trailing data\n");
+      return false;
+    }
+    target = std::move(parsed);
+    return true;
   } catch (const boost::archive::archive_exception& e) {
     const std::string msg =
-        std::string("boost::archive::archive_exception: ") + e.what();
-    MessageBoxA(NULL, msg.c_str(), "IPC exception", MB_OK | MB_ICONERROR);
+        std::string("Weasel IPC archive rejected: ") + e.what() + "\n";
+    OutputDebugStringA(msg.c_str());
+    return false;
   }
 }
 class Deserializer {

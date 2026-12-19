@@ -19,6 +19,33 @@ ResponseParser::ResponseParser(std::wstring* commit,
 }
 
 bool ResponseParser::operator()(LPWSTR buffer, UINT length) {
+  // Parse into a private snapshot. A malformed/truncated archive must not
+  // partially overwrite live style, candidates, status or committed text.
+  std::wstring commit = p_commit ? *p_commit : std::wstring();
+  Context context = p_context ? *p_context : Context();
+  Status status = p_status ? *p_status : Status();
+  Config config = p_config ? *p_config : Config();
+  UIStyle style = p_style ? *p_style : UIStyle();
+  ResponseParser staged(
+      p_commit ? &commit : nullptr, p_context ? &context : nullptr,
+      p_status ? &status : nullptr, p_config ? &config : nullptr,
+      p_style ? &style : nullptr);
+  if (!staged.Parse(buffer, length))
+    return false;
+  if (p_commit)
+    *p_commit = std::move(commit);
+  if (p_context)
+    *p_context = std::move(context);
+  if (p_status)
+    *p_status = std::move(status);
+  if (p_config)
+    *p_config = std::move(config);
+  if (p_style)
+    *p_style = std::move(style);
+  return true;
+}
+
+bool ResponseParser::Parse(LPWSTR buffer, UINT length) {
   wbufferstream bs(buffer, length);
   std::wstring line;
   while (bs.good()) {
@@ -28,11 +55,13 @@ bool ResponseParser::operator()(LPWSTR buffer, UINT length) {
 
     // file ends
     if (line == L".")
-      break;
+      return true;
 
     Feed(line);
+    if (failed_)
+      return false;
   }
-  return bs.good();
+  return false;
 }
 
 void ResponseParser::Feed(const std::wstring& line) {
