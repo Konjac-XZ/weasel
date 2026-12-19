@@ -63,6 +63,11 @@ void WeaselTSF::_ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
 }
 
 STDMETHODIMP WeaselTSF::OnSetFocus(BOOL fForeground) {
+  _hasFocus = !!fForeground;
+  if (!fForeground) {
+    _pendingKeyEdits = std::make_shared<weasel::PendingEditState>();
+    _pendingAsyncEdits = std::make_shared<weasel::PendingEditState>();
+  }
   if (fForeground)
     m_client.FocusIn();
   else {

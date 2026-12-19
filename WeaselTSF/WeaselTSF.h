@@ -3,6 +3,7 @@
 #include "Globals.h"
 #include <WeaselIPC.h>
 #include <WeaselIPCData.h>
+#include <WeaselPendingEdit.h>
 
 class CCandidateList;
 class CLangBarItemButton;
@@ -111,18 +112,22 @@ class WeaselTSF : public ITfTextInputProcessorEx,
 
   /* Composition */
   void _StartComposition(com_ptr<ITfContext> pContext,
-                         BOOL fCUASWorkaroundEnabled);
+                         BOOL fCUASWorkaroundEnabled,
+                         TfEditCookie ec = TF_INVALID_COOKIE);
   void _EndComposition(com_ptr<ITfContext> pContext,
                        BOOL clear,
-                       BOOL endUI = TRUE);
+                       BOOL endUI = TRUE,
+                       TfEditCookie ec = TF_INVALID_COOKIE);
   BOOL _ShowInlinePreedit(com_ptr<ITfContext> pContext,
-                          const std::shared_ptr<weasel::Context> context);
+                          const std::shared_ptr<weasel::Context> context,
+                          TfEditCookie ec = TF_INVALID_COOKIE);
   void _UpdateComposition(com_ptr<ITfContext> pContext);
   BOOL _IsComposing();
   BOOL _IsCurrentComposition(ITfComposition* pComposition);
   void _SetComposition(com_ptr<ITfComposition> pComposition);
   void _SetCompositionPosition(const RECT& rc);
-  BOOL _UpdateCompositionWindow(com_ptr<ITfContext> pContext);
+  BOOL _UpdateCompositionWindow(com_ptr<ITfContext> pContext,
+                                TfEditCookie ec = TF_INVALID_COOKIE);
   // Publish UI data after the composition position has been updated.
   void _FlushPendingUI();
   void _FinalizeComposition();
@@ -134,6 +139,21 @@ class WeaselTSF : public ITfTextInputProcessorEx,
 
   /* IPC */
   bool _EnsureServerConnected();
+  bool _CreateAsyncWindow();
+  void _DestroyAsyncWindow();
+  void _RefreshAsyncUI(DWORD session);
+  HRESULT _ApplyAsyncUI(TfEditCookie ec,
+                        ITfContext* context,
+                        DWORD session,
+                        const std::shared_ptr<weasel::PendingEditState>& state);
+  HRESULT _DoTrackedKeyEdit(
+      TfEditCookie ec,
+      ITfContext* context,
+      const std::shared_ptr<weasel::PendingEditState>& state);
+  static LRESULT CALLBACK _AsyncWindowProc(HWND window,
+                                           UINT message,
+                                           WPARAM wparam,
+                                           LPARAM lparam);
 
   /* UI */
   void _UpdateUI(const weasel::Context& ctx, const weasel::Status& status);
@@ -185,7 +205,9 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   void _ShowLanguageBar(BOOL show);
   void _EnableLanguageBar(BOOL enable);
 
-  BOOL _InsertText(com_ptr<ITfContext> pContext, const std::wstring& ext);
+  BOOL _InsertText(com_ptr<ITfContext> pContext,
+                   const std::wstring& ext,
+                   TfEditCookie ec = TF_INVALID_COOKIE);
 
   void _DeleteCandidateList();
 
@@ -228,6 +250,16 @@ class WeaselTSF : public ITfTextInputProcessorEx,
 
   /* Weasel Related */
   weasel::Client m_client;
+  HWND _asyncWindow = nullptr;
+  ATOM _asyncWindowClass = 0;
+  DWORD _asyncRetrySession = 0;
+  std::shared_ptr<weasel::PendingEditState> _pendingKeyEdits =
+      std::make_shared<weasel::PendingEditState>();
+  std::shared_ptr<weasel::PendingEditState> _pendingAsyncEdits =
+      std::make_shared<weasel::PendingEditState>();
+  unsigned int _normalEditDepth = 0;
+  bool _asyncRefreshing = false;
+  bool _hasFocus = false;
   DWORD _activateFlags;
 
   /* IME status */

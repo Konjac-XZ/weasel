@@ -53,19 +53,24 @@ STDMETHODIMP CStartCompositionEditSession::DoEditSession(TfEditCookie ec) {
     // The old composition's range is still visible while its asynchronous
     // end session is pending. Position only after the new composition has
     // actually been created, not from the response handler's stale range.
-    _pTextService->_UpdateCompositionWindow(_pContext);
+    _pTextService->_UpdateCompositionWindow(_pContext, ec);
   }
 
   return hr;
 }
 
 void WeaselTSF::_StartComposition(com_ptr<ITfContext> pContext,
-                                  BOOL fCUASWorkaroundEnabled) {
+                                  BOOL fCUASWorkaroundEnabled,
+                                  TfEditCookie ec) {
   com_ptr<CStartCompositionEditSession> pStartCompositionEditSession;
   pStartCompositionEditSession.Attach(
       new CStartCompositionEditSession(this, pContext, fCUASWorkaroundEnabled));
   _cand->StartUI();
   if (pStartCompositionEditSession != nullptr) {
+    if (ec != TF_INVALID_COOKIE) {
+      pStartCompositionEditSession->DoEditSession(ec);
+      return;
+    }
     HRESULT hr;
     pContext->RequestEditSession(_tfClientId, pStartCompositionEditSession,
                                  TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hr);
@@ -118,7 +123,8 @@ STDMETHODIMP CEndCompositionEditSession::DoEditSession(TfEditCookie ec) {
 
 void WeaselTSF::_EndComposition(com_ptr<ITfContext> pContext,
                                 BOOL clear,
-                                BOOL endUI) {
+                                BOOL endUI,
+                                TfEditCookie ec) {
   CEndCompositionEditSession* pEditSession;
   HRESULT hr;
   com_ptr<ITfComposition> pComposition = _pComposition;
@@ -127,8 +133,11 @@ void WeaselTSF::_EndComposition(com_ptr<ITfContext> pContext,
     _cand->EndUI();
   if ((pEditSession = new CEndCompositionEditSession(
            this, pContext, pComposition, clear)) != NULL) {
-    pContext->RequestEditSession(_tfClientId, pEditSession,
-                                 TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hr);
+    if (ec != TF_INVALID_COOKIE)
+      pEditSession->DoEditSession(ec);
+    else
+      pContext->RequestEditSession(_tfClientId, pEditSession,
+                                   TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hr);
     pEditSession->Release();
   }
 }
@@ -210,7 +219,8 @@ STDMETHODIMP CGetTextExtentEditSession::DoEditSession(TfEditCookie ec) {
 }
 
 /* Composition Window Handling */
-BOOL WeaselTSF::_UpdateCompositionWindow(com_ptr<ITfContext> pContext) {
+BOOL WeaselTSF::_UpdateCompositionWindow(com_ptr<ITfContext> pContext,
+                                         TfEditCookie ec) {
   com_ptr<ITfContextView> pContextView;
   if (pContext->GetActiveView(&pContextView) != S_OK)
     return FALSE;
@@ -221,6 +231,8 @@ BOOL WeaselTSF::_UpdateCompositionWindow(com_ptr<ITfContext> pContext) {
   if (pEditSession == NULL) {
     return FALSE;
   }
+  if (ec != TF_INVALID_COOKIE)
+    return SUCCEEDED(pEditSession->DoEditSession(ec));
   HRESULT hr;
   pContext->RequestEditSession(_tfClientId, pEditSession,
                                TF_ES_ASYNCDONTCARE | TF_ES_READ, &hr);
@@ -317,11 +329,14 @@ STDMETHODIMP CInlinePreeditEditSession::DoEditSession(TfEditCookie ec) {
 
 BOOL WeaselTSF::_ShowInlinePreedit(
     com_ptr<ITfContext> pContext,
-    const std::shared_ptr<weasel::Context> context) {
+    const std::shared_ptr<weasel::Context> context,
+    TfEditCookie ec) {
   com_ptr<CInlinePreeditEditSession> pEditSession;
   pEditSession.Attach(
       new CInlinePreeditEditSession(this, pContext, _pComposition, context));
   if (pEditSession != NULL) {
+    if (ec != TF_INVALID_COOKIE)
+      return SUCCEEDED(pEditSession->DoEditSession(ec));
     HRESULT hr;
     pContext->RequestEditSession(_tfClientId, pEditSession,
                                  TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hr);
@@ -375,28 +390,22 @@ STDMETHODIMP CInsertTextEditSession::DoEditSession(TfEditCookie ec) {
 }
 
 BOOL WeaselTSF::_InsertText(com_ptr<ITfContext> pContext,
-                            const std::wstring& text) {
+                            const std::wstring& text,
+                            TfEditCookie ec) {
   CInsertTextEditSession* pEditSession;
   HRESULT hr;
 
   if ((pEditSession = new CInsertTextEditSession(this, pContext, _pComposition,
                                                  text)) != NULL) {
-    pContext->RequestEditSession(_tfClientId, pEditSession,
-                                 TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hr);
+    if (ec != TF_INVALID_COOKIE)
+      pEditSession->DoEditSession(ec);
+    else
+      pContext->RequestEditSession(_tfClientId, pEditSession,
+                                   TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hr);
     pEditSession->Release();
   }
 
   return TRUE;
-}
-
-void WeaselTSF::_UpdateComposition(com_ptr<ITfContext> pContext) {
-  HRESULT hr;
-
-  _pEditSessionContext = pContext;
-
-  _pEditSessionContext->RequestEditSession(
-      _tfClientId, this, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hr);
-  _async_edit = !!(hr == TF_S_ASYNC);
 }
 
 /* Composition State */

@@ -38,6 +38,7 @@ WeaselTSF::WeaselTSF() {
 }
 
 WeaselTSF::~WeaselTSF() {
+  _DestroyAsyncWindow();
   DllRelease();
 }
 
@@ -97,6 +98,10 @@ STDMETHODIMP WeaselTSF::Activate(ITfThreadMgr* pThreadMgr,
 }
 
 STDMETHODIMP WeaselTSF::Deactivate() {
+  m_client.SetNotificationWindow(nullptr);
+  _DestroyAsyncWindow();
+  _hasFocus = false;
+  _asyncRetrySession = 0;
   m_client.EndSession();
 
   _InitTextEditSink(com_ptr<ITfDocumentMgr>());
@@ -162,6 +167,9 @@ STDMETHODIMP WeaselTSF::ActivateEx(ITfThreadMgr* pThreadMgr,
   if (!_InitThreadFocusSink())
     goto ExitError;
 
+  if (!_CreateAsyncWindow())
+    goto ExitError;
+  m_client.SetNotificationWindow(_asyncWindow);
   _EnsureServerConnected();
 
   return S_OK;
@@ -172,6 +180,8 @@ ExitError:
 }
 
 STDMETHODIMP WeaselTSF::OnSetThreadFocus() {
+  _hasFocus = true;
+  m_client.FocusIn();
   std::wstring _ToggleImeOnOpenClose{};
   RegGetStringValue(HKEY_CURRENT_USER, L"Software\\Rime\\weasel",
                     L"ToggleImeOnOpenClose", _ToggleImeOnOpenClose);
@@ -186,6 +196,10 @@ STDMETHODIMP WeaselTSF::OnSetThreadFocus() {
   return S_OK;
 }
 STDMETHODIMP WeaselTSF::OnKillThreadFocus() {
+  _hasFocus = false;
+  _pendingKeyEdits = std::make_shared<weasel::PendingEditState>();
+  _pendingAsyncEdits = std::make_shared<weasel::PendingEditState>();
+  m_client.FocusOut();
   _AbortComposition();
   return S_OK;
 }
