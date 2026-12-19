@@ -163,6 +163,17 @@ jobs:
           $ErrorActionPreference = 'Stop'
           output\7z.exe a -t7z "./output/archives/debug_symbols.7z" "output/*.pdb" -r
 
+      - name: Test asynchronous candidate updates
+        if: matrix.variant == 'msbuild'
+        shell: pwsh
+        run: |
+          cmake -S test/TestAsyncUI -B build/TestAsyncUI -A x64 -DBOOST_ROOT="$env:BOOST_ROOT"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build/TestAsyncUI --config Release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ctest --test-dir build/TestAsyncUI -C Release --output-on-failure
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
       - name: Upload artifacts
         if: matrix.variant == 'msbuild'
         uses: actions/upload-artifact@v6
