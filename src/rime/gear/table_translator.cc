@@ -19,6 +19,7 @@
 #include <rime/translation.h>
 #include <rime/dict/dictionary.h>
 #include <rime/dict/user_dictionary.h>
+#include <rime/gear/adaptive_table_translation.h>
 #include <rime/gear/charset_filter.h>
 #include <rime/gear/poet.h>
 #include <rime/gear/table_translator.h>
@@ -28,38 +29,6 @@
 namespace rime {
 
 static const char* kUnitySymbol = " \xe2\x98\xaf ";
-
-// Unlike UnionTranslation, exhaust the promoted user words before the lazy
-// static tail. Keep actual Phrase objects so Memory can learn and delete them.
-class AdaptiveTableTranslation : public Translation {
- public:
-  AdaptiveTableTranslation(CandidateList words, an<Translation> tail)
-      : words_(std::move(words)), tail_(tail) { Advance(); }
-  an<Candidate> Peek() override { return current_; }
-  bool Next() override {
-    if (exhausted()) return false;
-    if (cursor_ < words_.size()) ++cursor_;
-    else if (tail_ && !tail_->exhausted()) tail_->Next();
-    Advance();
-    return !exhausted();
-  }
- private:
-  void Advance() {
-    while (true) {
-      current_ = cursor_ < words_.size() ? words_[cursor_] :
-          tail_ && !tail_->exhausted() ? tail_->Peek() : nullptr;
-      if (!current_) { set_exhausted(true); return; }
-      if (seen_.insert(current_->text()).second) return;
-      if (cursor_ < words_.size()) ++cursor_;
-      else tail_->Next();
-    }
-  }
-  CandidateList words_;
-  an<Translation> tail_;
-  size_t cursor_ = 0;
-  hash_set<string> seen_;
-  an<Candidate> current_;
-};
 
 // TableTranslation
 
@@ -303,21 +272,6 @@ an<Translation> TableTranslator::Query(const string& input,
       else
         user_dict_->LookupWords(&learned, code, enable_completion_);
     }
-    DictEntryList entries;
-    for (; !learned.exhausted(); learned.Next()) entries.push_back(learned.Peek());
-    std::stable_sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
-      if (a->weight != b->weight) return a->weight > b->weight;
-      return a->remaining_code_length == 0 && b->remaining_code_length != 0;
-    });
-    CandidateList promoted;
-    for (const auto& e : entries) {
-      auto phrase = New<Phrase>(language(), e->remaining_code_length ? "completion" :
-                                "user_table", segment.start, segment.start + input.size(), e);
-      phrase->set_preedit(input);
-      phrase->set_comment("");
-      phrase->set_quality(initial_quality_ + 0.5 + std::exp(e->weight));
-      promoted.push_back(phrase);
-    }
     string folded = code;
     if (case_insensitive_) {
       for (char& c : folded) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
@@ -335,7 +289,7 @@ an<Translation> TableTranslator::Query(const string& input,
       tail = Cached<TableTranslation>(this, language(), folded, segment.start,
                   segment.start + input.size(), input, std::move(exact));
     }
-    if (promoted.empty() && (!tail || tail->exhausted()) && learn_unknown_on_space_ &&
+    if (learned.exhausted() && (!tail || tail->exhausted()) && learn_unknown_on_space_ &&
         !code.empty() && code == input && code[0] >= 'A' && code[0] <= 'Z' &&
         std::all_of(code.begin(), code.end(), [](char c) {
           return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
@@ -346,7 +300,9 @@ an<Translation> TableTranslator::Query(const string& input,
       raw->set_quality(initial_quality_ + 0.5);
       return New<UniqueTranslation>(raw);
     }
-    return New<AdaptiveTableTranslation>(std::move(promoted), tail);
+    return New<AdaptiveTableTranslation>(
+        std::move(learned).TakeEntries(), std::move(tail), language(),
+        segment.start, input, initial_quality_);
   }
 
   an<Translation> translation;
