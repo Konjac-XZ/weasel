@@ -7,6 +7,7 @@
 #include <boost/algorithm/string.hpp>
 #include <boost/range/adaptor/reversed.hpp>
 #include <cmath>
+#include <algorithm>
 #include <utf8.h>
 #include <rime/candidate.h>
 #include <rime/common.h>
@@ -27,6 +28,38 @@
 namespace rime {
 
 static const char* kUnitySymbol = " \xe2\x98\xaf ";
+
+// Unlike UnionTranslation, exhaust the promoted user words before the lazy
+// static tail. Keep actual Phrase objects so Memory can learn and delete them.
+class AdaptiveTableTranslation : public Translation {
+ public:
+  AdaptiveTableTranslation(CandidateList words, an<Translation> tail)
+      : words_(std::move(words)), tail_(tail) { Advance(); }
+  an<Candidate> Peek() override { return current_; }
+  bool Next() override {
+    if (exhausted()) return false;
+    if (cursor_ < words_.size()) ++cursor_;
+    else if (tail_ && !tail_->exhausted()) tail_->Next();
+    Advance();
+    return !exhausted();
+  }
+ private:
+  void Advance() {
+    while (true) {
+      current_ = cursor_ < words_.size() ? words_[cursor_] :
+          tail_ && !tail_->exhausted() ? tail_->Peek() : nullptr;
+      if (!current_) { set_exhausted(true); return; }
+      if (seen_.insert(current_->text()).second) return;
+      if (cursor_ < words_.size()) ++cursor_;
+      else tail_->Next();
+    }
+  }
+  CandidateList words_;
+  an<Translation> tail_;
+  size_t cursor_ = 0;
+  hash_set<string> seen_;
+  an<Candidate> current_;
+};
 
 // TableTranslation
 
@@ -223,6 +256,11 @@ TableTranslator::TableTranslator(const Ticket& ticket)
                     &encode_commit_history_);
     config->GetInt(name_space_ + "/max_phrase_length", &max_phrase_length_);
     config->GetInt(name_space_ + "/max_homographs", &max_homographs_);
+    string completion_order;
+    config->GetString(name_space_ + "/completion_order", &completion_order);
+    adaptive_completion_ = completion_order == "adaptive";
+    config->GetBool(name_space_ + "/case_insensitive", &case_insensitive_);
+    config->GetBool(name_space_ + "/learn_unknown_on_space", &learn_unknown_on_space_);
     if (enable_sentence_ || sentence_over_completion_ ||
         contextual_suggestions_) {
       poet_.reset(new Poet(language(), config, Poet::LeftAssociateCompare));
@@ -256,6 +294,60 @@ an<Translation> TableTranslator::Query(const string& input,
   const string& preedit(input);
   string code = input;
   boost::trim_right_if(code, boost::is_any_of(delimiters_));
+
+  if (adaptive_completion_) {
+    UserDictEntryIterator learned;
+    if (enable_user_dict) {
+      if (case_insensitive_)
+        user_dict_->LookupWordsFolded(&learned, code, enable_completion_);
+      else
+        user_dict_->LookupWords(&learned, code, enable_completion_);
+    }
+    DictEntryList entries;
+    for (; !learned.exhausted(); learned.Next()) entries.push_back(learned.Peek());
+    std::stable_sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
+      if (a->weight != b->weight) return a->weight > b->weight;
+      return a->remaining_code_length == 0 && b->remaining_code_length != 0;
+    });
+    CandidateList promoted;
+    for (const auto& e : entries) {
+      auto phrase = New<Phrase>(language(), e->remaining_code_length ? "completion" :
+                                "user_table", segment.start, segment.start + input.size(), e);
+      phrase->set_preedit(input);
+      phrase->set_comment("");
+      phrase->set_quality(initial_quality_ + 0.5 + std::exp(e->weight));
+      promoted.push_back(phrase);
+    }
+    string folded = code;
+    if (case_insensitive_) {
+      for (char& c : folded) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    }
+    // Moran's prism derives lowercase keys for every original spelling. One
+    // folded query therefore includes the case variants without an appended
+    // fallback stream or duplicate dictionary candidates.
+    an<Translation> tail;
+    if (enable_completion_) {
+      tail = Cached<LazyTableTranslation>(this, folded, segment.start,
+                       segment.start + input.size(), input, false);
+    } else {
+      DictEntryIterator exact;
+      if (dict_ && dict_->loaded()) dict_->LookupWords(&exact, folded, false, 0, &blacklist());
+      tail = Cached<TableTranslation>(this, language(), folded, segment.start,
+                  segment.start + input.size(), input, std::move(exact));
+    }
+    if (promoted.empty() && (!tail || tail->exhausted()) && learn_unknown_on_space_ &&
+        !code.empty() && code == input && code[0] >= 'A' && code[0] <= 'Z' &&
+        std::all_of(code.begin(), code.end(), [](char c) {
+          return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        })) {
+      auto raw = New<SimpleCandidate>("english_raw", segment.start,
+                                      segment.start + input.size(), input, "");
+      raw->set_preedit(input);
+      raw->set_quality(initial_quality_ + 0.5);
+      return New<UniqueTranslation>(raw);
+    }
+    return New<AdaptiveTableTranslation>(std::move(promoted), tail);
+  }
 
   an<Translation> translation;
   if (enable_completion_) {
