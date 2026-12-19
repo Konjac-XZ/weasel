@@ -11,6 +11,7 @@ if ($h -or $help -eq "--help") {
   --help                         show help message
   -proxy [string]                default no proxy, format like http://yourdomain:port
   -tag [string]                  default the latest public release, or tag_name like 1.11.2 or latest(for nightly build)
+                                 -use dev defaults to the pinned librime 1.17.0 release
   -os [string]                   default your running system if it's not set, Windows or macOS optional
   -build_variant [string]        default msvc for Windows, universal for macOS. clang and mingw are optional for Windows too
   -extract [boolean]             default false, 7z in PATH is required
@@ -109,6 +110,9 @@ if (Test-Path "$home_dir/.get-rime.conf.ps1") { & "$home_dir/.get-rime.conf.ps1"
 if (!$api_pat) { $api_pat = "https://api.github.com/repos/rime/librime/releases/" }
 if ($tag) {
   $apiUrl = $api_pat + "tags/$tag"
+} elseif ($use -eq "dev") {
+  # Match the librime submodule pin used by source builds.
+  $apiUrl = $api_pat + "tags/1.17.0"
 } else {
   $apiUrl = $api_pat + "latest"
 }
