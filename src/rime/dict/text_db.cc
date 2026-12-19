@@ -5,6 +5,7 @@
 // 2013-04-14 GONG Chen <chen.sst@gmail.com>
 //
 #include <rime/dict/db_utils.h>
+#include <rime/dict/folded_index.h>
 #include <rime/dict/text_db.h>
 
 namespace rime {
@@ -85,6 +86,8 @@ bool TextDb::Update(const string& key, const string& value) {
     return false;
   DLOG(INFO) << "update db entry: " << key << " => " << value;
   data_[key] = value;
+  if (folded_index_)
+    folded_index_->Apply(key, &value);
   ++revision_;
   modified_ = true;
   return true;
@@ -96,6 +99,8 @@ bool TextDb::Erase(const string& key) {
   DLOG(INFO) << "erase db entry: " << key;
   if (data_.erase(key) == 0)
     return false;
+  if (folded_index_)
+    folded_index_->Apply(key, nullptr);
   ++revision_;
   modified_ = true;
   return true;
@@ -151,6 +156,7 @@ bool TextDb::Close() {
 }
 
 void TextDb::Clear() {
+  folded_index_.reset();
   ++revision_;
   metadata_.clear();
   data_.clear();

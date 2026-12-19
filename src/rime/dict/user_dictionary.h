@@ -21,6 +21,7 @@ class UserDictEntryIterator : public DictEntryFilterBinder {
 
   void Add(an<DictEntry>&& entry);
   void SetEntries(DictEntryList&& entries);
+  DictEntryList TakeEntries() &&;
   void SortRange(size_t start, size_t count);
 
   void AddFilter(DictEntryFilter filter) override;
@@ -108,8 +109,7 @@ class UserDictionary : public Class<UserDictionary, const Ticket&> {
   TickCount tick_ = 0;
   time_t transaction_time_ = 0;
   uint64_t folded_revision_ = uint64_t(-1);
-  // Folded code -> original database key and packed value.
-  std::multimap<string, std::pair<string, string>> folded_index_;
+  TickCount folded_tick_ = 0;
 };
 
 class UserDictionaryComponent : public UserDictionary::Component {

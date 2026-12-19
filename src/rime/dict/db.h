@@ -13,6 +13,8 @@
 
 namespace rime {
 
+class FoldedIndex;
+
 class DbAccessor {
  public:
   DbAccessor() = default;
@@ -33,7 +35,7 @@ class DbAccessor {
 class Db : public Class<Db, const string&> {
  public:
   Db(const path& file_path, const string& name);
-  virtual ~Db() = default;
+  virtual ~Db();
 
   RIME_DLL bool Exists() const;
   RIME_DLL virtual bool Remove();
@@ -63,6 +65,8 @@ class Db : public Class<Db, const string&> {
   bool disabled() const { return disabled_; }
   // In-process invalidation shared by every user of this database object.
   uint64_t revision() const { return revision_; }
+  // Created only for clients that opt in to case-insensitive user-code lookup.
+  const FoldedIndex* GetFoldedIndex();
   void disable() { disabled_ = true; }
   void enable() { disabled_ = false; }
 
@@ -73,6 +77,7 @@ class Db : public Class<Db, const string&> {
   bool readonly_ = false;
   bool disabled_ = false;
   uint64_t revision_ = 0;
+  the<FoldedIndex> folded_index_;
 };
 
 class Transactional {

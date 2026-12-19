@@ -9,12 +9,40 @@
 #include <leveldb/write_batch.h>
 #include <rime/common.h>
 #include <rime/service.h>
+#include <rime/dict/folded_index.h>
 #include <rime/dict/level_db.h>
 #include <rime/dict/user_db.h>
 
 namespace rime {
 
 static const char* kMetaCharacter = "\x01";
+
+// Match QueryAll's lower bound, including when replaying an already committed
+// WriteBatch. No secondary log is needed, even if the first folded lookup
+// happens after a transaction has started.
+static bool is_data_key(const leveldb::Slice& key) {
+  return !key.empty() && static_cast<unsigned char>(key[0]) >= ' ';
+}
+
+class FoldedBatch : public leveldb::WriteBatch::Handler {
+ public:
+  explicit FoldedBatch(FoldedIndex* index) : index_(index) {}
+
+  void Put(const leveldb::Slice& key, const leveldb::Slice& value) override {
+    if (is_data_key(key)) {
+      string packed = value.ToString();
+      index_->Apply(key.ToString(), &packed);
+    }
+  }
+
+  void Delete(const leveldb::Slice& key) override {
+    if (is_data_key(key))
+      index_->Apply(key.ToString(), nullptr);
+  }
+
+ private:
+  FoldedIndex* index_;
+};
 
 struct LevelDbCursor {
   leveldb::Iterator* iterator = nullptr;
@@ -184,7 +212,11 @@ bool LevelDb::Update(const string& key, const string& value) {
     return false;
   DLOG(INFO) << "update db entry: " << key << " => " << value;
   bool ok = db_->Update(key, value, in_transaction());
-  if (ok && !in_transaction()) ++revision_;
+  if (ok && !in_transaction()) {
+    if (folded_index_ && is_data_key(key))
+      folded_index_->Apply(key, &value);
+    ++revision_;
+  }
   return ok;
 }
 
@@ -193,7 +225,11 @@ bool LevelDb::Erase(const string& key) {
     return false;
   DLOG(INFO) << "erase db entry: " << key;
   bool ok = db_->Erase(key, in_transaction());
-  if (ok && !in_transaction()) ++revision_;
+  if (ok && !in_transaction()) {
+    if (folded_index_ && is_data_key(key))
+      folded_index_->Apply(key, nullptr);
+    ++revision_;
+  }
   return ok;
 }
 
@@ -288,6 +324,7 @@ bool LevelDb::Close() {
   if (!loaded())
     return false;
 
+  folded_index_.reset();
   db_->Release();
 
   LOG(INFO) << "closed db '" << name() << "'.";
@@ -330,9 +367,16 @@ bool LevelDb::CommitTransaction() {
     return false;
   bool dirty = db_->batch_dirty;
   bool ok = db_->CommitBatch();
+  if (ok && dirty) {
+    if (folded_index_) {
+      FoldedBatch changes(folded_index_.get());
+      if (!db_->batch.Iterate(&changes).ok())
+        folded_index_.reset();  // rebuild from durable data on next lookup
+    }
+    ++revision_;
+  }
   db_->ClearBatch();
   in_transaction_ = false;
-  if (ok && dirty) ++revision_;
   return ok;
 }
 

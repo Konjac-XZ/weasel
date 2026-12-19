@@ -18,6 +18,7 @@
 #include <rime/algo/syllabifier.h>
 #include <rime/algo/strings.h>
 #include <rime/dict/db.h>
+#include <rime/dict/folded_index.h>
 #include <rime/dict/table.h>
 #include <rime/dict/user_dictionary.h>
 #include <rime/dict/vocabulary.h>
@@ -108,6 +109,15 @@ void UserDictEntryIterator::Add(an<DictEntry>&& entry) {
 
 void UserDictEntryIterator::SetEntries(DictEntryList&& entries) {
   cache_ = std::move(entries);
+}
+
+DictEntryList UserDictEntryIterator::TakeEntries() && {
+  if (!index_ && !filter_)
+    return std::move(cache_);
+  DictEntryList remaining;
+  for (; !exhausted(); Next())
+    remaining.push_back(Peek());
+  return remaining;
 }
 
 void UserDictEntryIterator::SortRange(size_t start, size_t count) {
@@ -418,44 +428,6 @@ size_t UserDictionary::LookupWords(UserDictEntryIterator* result,
   return count;
 }
 
-size_t UserDictionary::LookupWordsFolded(UserDictEntryIterator* result,
-                                       const string& input, bool predictive) {
-  if (!loaded()) return 0;
-  auto fold = [](string s) {
-    for (char& c : s) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-    return s;
-  };
-  if (folded_revision_ != db_->revision()) {
-    folded_index_.clear();
-    auto accessor = db_->QueryAll();
-    string key, value;
-    while (accessor && accessor->GetNextRecord(&key, &value)) {
-      auto tab = key.find('\t');
-      if (tab == string::npos) continue;
-      string code = key.substr(0, tab);
-      boost::trim_right(code);
-      folded_index_.emplace(fold(code), std::make_pair(key, value));
-    }
-    folded_revision_ = db_->revision();
-    FetchTickCount();
-  }
-  const string prefix = fold(input);
-  size_t count = 0;
-  for (auto it = folded_index_.lower_bound(prefix);
-       it != folded_index_.end() && boost::starts_with(it->first, prefix); ++it) {
-    if (!predictive && it->first != prefix) continue;
-    string full_code;
-    auto e = CreateDictEntry(it->second.first, it->second.second, tick_ + 1,
-                             1.0, input.size(), &full_code);
-    if (!e) continue;
-    e->custom_code = full_code;  // Learn/delete the original record, not a copy.
-    e->remaining_code_length = it->first.size() - prefix.size();
-    result->Add(std::move(e));
-    ++count;
-  }
-  return count;
-}
-
 bool UserDictionary::UpdateEntry(const DictEntry& entry, int commits) {
   return UpdateEntry(entry, commits, "");
 }
@@ -507,18 +479,21 @@ bool UserDictionary::Initialize() {
   return db_->MetaUpdate("/tick", "0");
 }
 
-bool UserDictionary::FetchTickCount() {
+static bool read_tick_count(Db* db, TickCount* tick) {
   string value;
   try {
     // an earlier version mistakenly wrote tick count into an empty key
-    if (!db_->MetaFetch("/tick", &value) && !db_->Fetch("", &value))
+    if (!db->MetaFetch("/tick", &value) && !db->Fetch("", &value))
       return false;
-    tick_ = std::stoul(value);
+    *tick = std::stoul(value);
     return true;
   } catch (...) {
-    // tick_ = 0;
     return false;
   }
+}
+
+bool UserDictionary::FetchTickCount() {
+  return read_tick_count(db_.get(), &tick_);
 }
 
 bool UserDictionary::NewTransaction() {
@@ -543,7 +518,11 @@ bool UserDictionary::RevertRecentTransaction() {
     return false;
   if (time(NULL) - transaction_time_ > 3 /*seconds*/)
     return false;
-  return db->AbortTransaction();
+  if (!db->AbortTransaction())
+    return false;
+  if (folded_revision_ != uint64_t(-1))
+    FetchTickCount();
+  return true;
 }
 
 bool UserDictionary::CommitPendingTransaction() {
@@ -574,25 +553,17 @@ bool UserDictionary::TranslateCodeToString(const Code& code, string* result) {
   return true;
 }
 
-an<DictEntry> UserDictionary::CreateDictEntry(const string& key,
-                                              const string& value,
-                                              TickCount present_tick,
-                                              double credibility,
-                                              double quality_len,
-                                              string* full_code) {
-  an<DictEntry> e;
-  size_t separator_pos = key.find('\t');
-  if (separator_pos == string::npos)
-    return e;
-  UserDbValue v;
-  if (!v.Unpack(value))
-    return e;
-  if (v.commits < 0)  // deleted entry
-    return e;
+static an<DictEntry> create_dict_entry(const string& key,
+                                       size_t separator_pos,
+                                       UserDbValue v,
+                                       TickCount present_tick,
+                                       double credibility,
+                                       double quality_len,
+                                       string* full_code) {
   if (v.tick < present_tick)
     v.dee = algo::formula_d(0, (double)present_tick, v.dee, (double)v.tick);
   // create!
-  e = New<DictEntry>();
+  auto e = New<DictEntry>();
   e->text = key.substr(separator_pos + 1);
   e->commit_count = v.commits;
   // TODO: argument s not defined...
@@ -609,6 +580,60 @@ an<DictEntry> UserDictionary::CreateDictEntry(const string& key,
              << ", commit_count = " << e->commit_count
              << ", present_tick = " << present_tick;
   return e;
+}
+
+an<DictEntry> UserDictionary::CreateDictEntry(const string& key,
+                                              const string& value,
+                                              TickCount present_tick,
+                                              double credibility,
+                                              double quality_len,
+                                              string* full_code) {
+  size_t separator_pos = key.find('\t');
+  UserDbValue v;
+  if (separator_pos == string::npos || !v.Unpack(value) || v.commits < 0)
+    return nullptr;
+  return create_dict_entry(key, separator_pos, v, present_tick, credibility,
+                           quality_len, full_code);
+}
+
+size_t UserDictionary::LookupWordsFolded(UserDictEntryIterator* result,
+                                        const string& input,
+                                        bool predictive) {
+  if (!loaded())
+    return 0;
+  const auto* index = db_->GetFoldedIndex();
+  if (!index)
+    return 0;
+  if (folded_revision_ != db_->revision()) {
+    // Readers must catch up even if another instance has an open batch.
+    // Preserve the writer's newer clock, but rank only by committed time.
+    folded_tick_ = tick_;
+    if (read_tick_count(db_.get(), &folded_tick_)) {
+      auto tx = As<Transactional>(db_);
+      if (!tx || !tx->in_transaction() || tick_ < folded_tick_)
+        tick_ = folded_tick_;
+    }
+    folded_revision_ = db_->revision();
+  }
+  const string prefix = FoldedIndex::Fold(input);
+  const auto& entries = index->entries();
+  size_t count = 0;
+  for (auto it = entries.lower_bound({prefix, ""}); it != entries.end(); ++it) {
+    const auto& [code, key] = it->first;
+    if (predictive ? !boost::starts_with(code, prefix) : code != prefix)
+      break;
+    const auto* value = it->second.Decode();
+    if (!value)
+      continue;
+    string full_code;
+    auto e = create_dict_entry(key, key.find('\t'), *value, folded_tick_ + 1,
+                               1.0, input.size(), &full_code);
+    e->custom_code = std::move(full_code);
+    e->remaining_code_length = static_cast<int>(code.size() - prefix.size());
+    result->Add(std::move(e));
+    ++count;
+  }
+  return count;
 }
 
 // UserDictionaryComponent members

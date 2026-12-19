@@ -10,6 +10,7 @@
 #include <rime/resource.h>
 #include <rime/service.h>
 #include <rime/dict/db.h>
+#include <rime/dict/folded_index.h>
 
 namespace rime {
 
@@ -38,6 +39,22 @@ path DbComponentBase::DbFilePath(const string& name,
 
 Db::Db(const path& file_path, const string& name)
     : name_(name), file_path_(file_path) {}
+
+Db::~Db() = default;
+
+const FoldedIndex* Db::GetFoldedIndex() {
+  if (!folded_index_) {
+    auto records = QueryAll();
+    if (!records)
+      return nullptr;
+    auto index = make_unique<FoldedIndex>();
+    string key, value;
+    while (records->GetNextRecord(&key, &value))
+      index->Apply(key, &value);
+    folded_index_ = std::move(index);
+  }
+  return folded_index_.get();
+}
 
 bool Db::Exists() const {
   return std::filesystem::exists(file_path());
