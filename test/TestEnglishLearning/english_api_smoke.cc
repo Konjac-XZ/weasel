@@ -71,6 +71,37 @@ int main(int argc, char** argv) {
     api->process_key(session, ' ', 0);
     check(commit() == completion, "normal completion selected by Space");
     check(probe().find("Endp\t") == std::string::npos, "prefix not learned");
+    struct Excluded {
+      const char* text;
+      int key;
+      int mask;
+    };
+    for (const auto& item : {
+             Excluded{"QzxvCancelWord", 0xff1b, 0},
+             Excluded{"QzxvPunctWord", '.', 0},
+             Excluded{"QzxvShiftWord", ' ', 1},
+             Excluded{"QzxvCtrlWord", ' ', 4},
+             Excluded{"QzxvAltWord", ' ', 8},
+             Excluded{"QzxvReleaseWord", ' ', 1 << 30}}) {
+      check(first(item.text) == item.text, "raw exclusion fixture");
+      api->process_key(session, item.key, item.mask);
+      api->clear_composition(session);
+      api->set_option(session, "ascii_mode", false);
+      commit();
+      check(probe().find(std::string(item.text) + "\t") == std::string::npos,
+            "raw word learned without unmodified Space");
+    }
+    // Native and Lua Memory observers share one English dictionary. A menu
+    // refresh in the first observer must not delete the replacement candidate.
+    probe("seed|QzxvSharedFirst|qzxvsharedfirst|30");
+    probe("seed|QzxvSharedSecond|qzxvsharedsecond|1");
+    check(first("QzxvShared") == "QzxvSharedFirst", "shared deletion fixture");
+    check(api->delete_candidate(session, 0), "delete first shared entry");
+    check(first("QzxvShared") == "QzxvSharedSecond", "keep second shared entry");
+    auto remaining = probe();
+    check(remaining.find("QzxvSharedFirst\t") == std::string::npos &&
+          remaining.find("QzxvSharedSecond\t1\t") != std::string::npos,
+          "delete only the selected word");
     std::cout << "PASS " << checks << " native C API checks; pointer bits=" << sizeof(void*)*8 << '\n';
   } catch (const std::exception& e) { std::cerr << "FAIL " << e.what() << '\n'; result = 1; }
   if (session) api->destroy_session(session);

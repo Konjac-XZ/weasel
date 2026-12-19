@@ -38,6 +38,7 @@ def main():
  p.add_argument('--diagnostic',action='store_true');p.add_argument('--dll',default=str(ROOT.parent/'build/bin/Release/rime.dll'))
  p.add_argument('--limit',type=int)
  args=p.parse_args();opts=json.loads(Path(args.options_file).read_text(encoding='utf-8')) if args.options_file else {}
+ opts.setdefault('sentence_metrics',True)
  out=ROOT/'results'/args.name;out.mkdir(parents=True,exist_ok=False)
  user=out/'user';shutil.copytree(OLD/'results/baseline-20261023/user',user,copy_function=resources,
   ignore=shutil.ignore_patterns('*.userdb','*.log','personal.sqlite3*'))
@@ -59,12 +60,18 @@ def main():
  if args.split!='all':rows=[r for r in rows if r['split']==args.split]
  if args.limit is not None:rows=rows[:args.limit]
  engine=b.Engine(user,out);records=[];before_memory=memory();started=time.perf_counter()
+ set_property=engine.fn('set_property',None,C.c_size_t,C.c_char_p,C.c_char_p)
  try:
   with (out/'predictions.jsonl').open('w',encoding='utf-8',buffering=1) as f:
    for i,r in enumerate(rows,1):
     s=engine.sessions['native']
+    # A complete dictionary hit can bypass the translator. Older DLLs also
+    # retain the previous graph's diagnostics in session-scoped properties.
+    set_property(s,b'sentence_search_metrics',b'')
     if args.diagnostic:
-     engine.fn('set_property',None,C.c_size_t,C.c_char_p,C.c_char_p)(s,b'sentence_diagnostic_reference',r['reference'].encode())
+     for prop in (b'sentence_reference_score',b'sentence_reference_details',b'sentence_candidate_details'):
+      set_property(s,prop,b'')
+     set_property(s,b'sentence_diagnostic_reference',r['reference'].encode())
     v=engine.query('native',r['ziranma'])
     v['search_metrics']=json.loads(property_value(engine,s,'sentence_search_metrics') or '{}')
     if args.diagnostic:

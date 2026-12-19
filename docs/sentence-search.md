@@ -19,7 +19,15 @@ When no cutoff is specified, packed search uses 1.0; explicit schema settings wi
 No character-context mode, diversity reranking, grammar-query cache or profiling
 is enabled by default.
 
-All settings are under the script translator's namespace (`smart` for Moran):
+All paths share a single terminal node. The last edge still carries its
+dictionary entry and the grammar score for the end of a sentence. After four
+duplicate completed paths, enumeration also discards repeated prefixes at the
+same context node. A rolling hash locates possible matches and exact byte
+comparison across word boundaries confirms them. Different contexts remain
+eligible even if their text is identical. This lets highly ambiguous inputs
+reach additional distinct candidates within the same expansion budget.
+
+Settings use the script translator's namespace (`smart` for Moran).
 
 ```yaml
 patch:
@@ -30,12 +38,18 @@ This opt-out also restores the original admission and default cutoff unless
 separately overridden. The regular `translator` namespace works in the same way.
 The build itself does not edit any user schema or user dictionary.
 
-Additional settings: `sentence_unique_entries`, `sentence_state_budget`,
+Additional settings include `sentence_unique_entries`, `sentence_state_budget`,
 `sentence_pool_budget`, `sentence_expansion_budget`, `sentence_entry_scale`,
 `sentence_grammar_scale`, `sentence_word_bonus`, `sentence_character_context`,
-`sentence_diversity`, `sentence_diversity_window`, `sentence_query_cache` and
-`sentence_profile`. The optional metrics and reference-path diagnostics are for
-isolated evaluation; reference text is never used to select candidates.
+`sentence_diversity`, `sentence_diversity_window` and `sentence_query_cache`.
+
+Enable `sentence_metrics` to publish `sentence_search_metrics` with counters
+including `pruned_prefixes`. Enable `sentence_profile` for counters and phase
+timings. Both switches default to false. The isolated evaluator enables
+counters explicitly. The independent `sentence_diagnostic_reference` property
+requests path diagnostics without participating in candidate selection.
+See [candidate replay](../test/TestEnglishLearning/README.md) for a separate
+cross-version check using the Moran dictionary and grammar.
 
 The low-level table lookup also combines Access/Advance node location and avoids
 constructing empty accessors, without changing dictionary results or traversal.

@@ -29,9 +29,131 @@ class TestGrammar : public Grammar {
     return static_cast<double>(hash % 10000) / 333.0 - 15;
   }
 };
+
+static void AddWord(WordGraph& graph, int start, int end, const string& text,
+                    double weight, int id = 0) {
+  auto entry = New<DictEntry>();
+  entry->text = text;
+  entry->weight = weight;
+  entry->code.push_back(id);
+  graph[start][end].push_back(entry);
+}
+
+static void CheckDuplicatePrefixes() {
+  Poet poet(nullptr, nullptr);
+  WordGraph graph;
+  // 28,657 segmentations spell the first text. Without prefix pruning the
+  // default 20,000 pops run out before the second distinct completion.
+  constexpr int length = 22;
+  string first, second = "乙";
+  for (int i = 0; i < length; ++i) {
+    AddWord(graph, i, i + 1, "甲", -1);
+    if (i + 2 <= length)
+      AddWord(graph, i, i + 2, "甲甲", -24);
+    first += "甲";
+    if (i) second += "甲";
+  }
+  AddWord(graph, 0, 1, "乙", -40);
+  SentenceSearchOptions options;
+  options.packed_search = true;
+  options.entry_scale = 0.75;
+  options.word_bonus = -2;
+  options.metrics = true;
+  for (bool characters : {false, true}) {
+    options.character_context = characters;
+    options.cache_queries = characters;
+    auto result = poet.MakeSentences(graph, length, "前文", 2, 1.0, options);
+    if (result.size() != 2 || result[0]->text() != first ||
+        result[1]->text() != second || result[0]->size() != length ||
+        result[1]->size() != length)
+      throw std::runtime_error("duplicate segmentations exhausted search");
+    for (const auto& sentence : result) {
+      if (sentence->weight() != poet.ReferenceScore(
+              graph, length, "前文", sentence->text(), options))
+        throw std::runtime_error("prefix pruning changed the best score");
+    }
+    const auto& metrics = poet.search_metrics();
+    if (metrics.find("\"budget_exhausted\":false") == string::npos ||
+        metrics.find("\"pruned_prefixes\":") == string::npos ||
+        metrics.find("\"pruned_prefixes\":0,") != string::npos ||
+        metrics.find("dag_build_ms") != string::npos)
+      throw std::runtime_error("unexpected metrics after prefix pruning");
+  }
+
+  graph.clear();
+  // Warm up the prefix index with duplicates, then converge distinct texts
+  // with the same rolling hash ("Aa" and "BB") at an identical context.
+  // Preserve both and choose the very first entry on a score tie.
+  for (int i = 0; i < 8; ++i)
+    AddWord(graph, 0, 1, "P", -1, i);
+  AddWord(graph, 0, 1, "Aa", -2);
+  AddWord(graph, 0, 1, "BB", -2);
+  for (int i = 1; i <= 4; ++i)
+    AddWord(graph, i, i + 1, "𠀀", -1);
+  const string suffix = "𠀀𠀀𠀀𠀀";
+  options.metrics = false;
+  for (bool characters : {false, true}) {
+    options.character_context = characters;
+    auto result = poet.MakeSentences(graph, 5, "", 3, 1.0, options);
+    if (result.size() != 3 || result[0]->text() != "P" + suffix ||
+        result[0]->components()[0].code[0] != 0 ||
+        result[1]->text() != "Aa" + suffix ||
+        result[2]->text() != "BB" + suffix)
+      throw std::runtime_error("prefix hash collision or unstable tie");
+    if (poet.search_metrics() != "{}")
+      throw std::runtime_error("counters leaked into ordinary searches");
+  }
+
+  graph.clear();
+  AddWord(graph, 0, 1, "甲", -1);
+  AddWord(graph, 0, 1, "乙", -1);
+  AddWord(graph, 1, 2, "丙", -1);
+  AddWord(graph, 1, 2, "丁", -1);
+  options.profile = true;
+  auto result = poet.MakeSentences(graph, 2, "", 4, 1.0, options);
+  if (result.size() != 4 || result[0]->text() != "甲丙" ||
+      result[1]->text() != "甲丁" || result[2]->text() != "乙丙" ||
+      result[3]->text() != "乙丁" ||
+      poet.search_metrics().find("\"created_nodes\":4,") == string::npos ||
+      poet.search_metrics().find("\"dag_build_ms\":") == string::npos)
+    throw std::runtime_error("terminal sharing changed ties or profile");
+  if (!poet.MakeSentences({}, 2, "", 4, 1.0, options).empty() ||
+      poet.search_metrics() != "{}")
+    throw std::runtime_error("unreachable graph retained previous metrics");
+  std::cout << "Duplicate-prefix, hash collision, terminal and metrics checks passed\n";
+}
+
+static void CheckDistinctContexts(Poet& poet) {
+  WordGraph graph;
+  for (int i = 0; i < 8; ++i)
+    AddWord(graph, 0, 1, "P", 100, i);
+  AddWord(graph, 0, 1, "A", 0);
+  AddWord(graph, 0, 2, "AB", 0);
+  AddWord(graph, 1, 2, "B", 0);
+  AddWord(graph, 2, 3, "C", 0);
+  AddWord(graph, 3, 4, "甲", 0);
+  AddWord(graph, 3, 4, "X", 0);
+  // Both prefixes spell ABC, but TestGrammar prefers the AB/C context for
+  // 甲 and A/B/C for X. Text-only pruning would lose one best segmentation.
+  SentenceSearchOptions options;
+  options.packed_search = true;
+  auto result = poet.MakeSentences(graph, 4, "", 4, 1e9, options);
+  if (result.size() != 4 || result[2]->text() != "ABC甲" ||
+      result[2]->word_lengths() != vector<size_t>{2, 1, 1} ||
+      result[3]->text() != "ABCX" ||
+      result[3]->word_lengths() != vector<size_t>{1, 1, 1, 1})
+    throw std::runtime_error("equal text with distinct contexts merged");
+  for (auto& sentence : result) {
+    if (sentence->weight() != poet.ReferenceScore(
+            graph, 4, "", sentence->text(), options))
+      throw std::runtime_error("lost better-scoring context");
+  }
+}
+
 // Exhaustive oracle on small DAGs, including duplicate texts, alternative
 // segmentations and positive edge scores. No dictionary or corpus is used.
 int main() {
+  CheckDuplicatePrefixes();
   {
     // Eight equal-score choices at six positions produce 262144 paths, but
     // only 64 last-two-word states. Equal-bound prefixes must not starve all
@@ -88,6 +210,7 @@ int main() {
   for (int with_grammar = 0; with_grammar < 2; ++with_grammar) {
   if (with_grammar) Registry::instance().Register("grammar", new Component<TestGrammar>);
   Poet poet(nullptr, nullptr);
+  if (with_grammar) CheckDistinctContexts(poet);
   TestGrammar grammar(nullptr);
   for (int trial = 0; trial < 100; ++trial) {
     SentenceSearchOptions options;

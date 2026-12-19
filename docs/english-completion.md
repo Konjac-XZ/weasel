@@ -19,8 +19,17 @@ This mode is intended for the English table translator (`enable_sentence: false`
 records. Static lookup uses the folded spelling: the prism must derive lowercase
 keys for every original spelling, as Moran's English prism already does. Candidate
 text variants remain distinct. Learned records keep their original database keys.
-The transient user-code index is invalidated by visible database mutations; empty
-transactions do not invalidate it. Both LevelDB and plain text user DBs are covered.
+The first folded lookup builds one transient index for the open database.
+All readers share it. LevelDB replays a successful write batch into the index
+and discards aborted changes. TextDb updates it as each write becomes visible.
+Reopening the database starts with a fresh index. Parsed records can be reused,
+but dynamic scores are calculated with the current committed clock.
+
+The adaptive translator builds a heap of indices into the matching entries.
+Ties after weight and exactness retain the original lookup order. It creates
+genuine Phrase candidates as the menu consumes them and continues into the
+entire static tail. A delete request targets the selected candidate only,
+even when a Lua Memory and a native translator both observe the same change.
 
 The Moran English filter modifies display through a ShadowCandidate retaining the
 underlying Phrase. Its genuine preedit is changed directly; constructing a fresh
@@ -41,6 +50,10 @@ no installed `Win32/rime.dll` exists. Keep the tested Win32 output for packaging
 
 ## Verification
 
+- [Candidate replay](../test/TestEnglishLearning/README.md) compares both DB
+  backends, cold and warm timings, post-learning queries, complete paging and
+  persisted deletion. [Folded index tests](../test/TestFoldedIndex/README.md)
+  compare the incremental index against full scans.
 - Rime `tests/english_learning_integration.py`: real production pipeline, isolated
   user DB; run for `--backend userdb` and `--backend plain_userdb`, then `--reopen`.
 - Rime `tests/english_clock_regression.py`: no-probe mixed raw/native/raw text DB
