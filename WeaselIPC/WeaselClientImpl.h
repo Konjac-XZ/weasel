@@ -23,6 +23,9 @@ class ClientImpl {
   bool SelectCandidateOnCurrentPage(size_t index);
   bool HighlightCandidateOnCurrentPage(size_t index);
   bool ChangePage(bool backward);
+  bool RefreshContext();
+  void SetNotificationWindow(HWND window) { notification_window = window; }
+  bool IsSession(DWORD id) const { return id && session_id == id; }
   void UpdateInputPosition(RECT const& rc);
   void FocusIn();
   void FocusOut();
@@ -42,6 +45,7 @@ class ClientImpl {
   UINT session_id;
   std::wstring app_name;
   bool is_ime;
+  HWND notification_window = nullptr;
 
   PipeChannel<PipeMessage> channel;
 };

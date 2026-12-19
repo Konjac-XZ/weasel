@@ -182,10 +182,19 @@ bool ClientImpl::GetResponseData(ResponseHandler const& handler) {
   return channel.HandleResponseData(handler);
 }
 
+bool ClientImpl::RefreshContext() {
+  return _Active() && _SendMessage(WEASEL_IPC_REFRESH_CONTEXT, 0, session_id);
+}
+
 bool ClientImpl::_WriteClientInfo() {
   channel << L"action=session\n";
   channel << L"session.client_app=" << app_name.c_str() << L"\n";
   channel << L"session.client_type=" << (is_ime ? L"ime" : L"tsf") << L"\n";
+  if (notification_window)
+    channel << L"session.notification_window="
+            << static_cast<UINT32>(
+                   reinterpret_cast<UINT_PTR>(notification_window))
+            << L"\n";
   channel << L".\n";
   return true;
 }
@@ -282,4 +291,16 @@ bool Client::Echo() {
 
 bool Client::GetResponseData(ResponseHandler handler) {
   return m_pImpl->GetResponseData(handler);
+}
+
+bool Client::RefreshContext() {
+  return m_pImpl->RefreshContext();
+}
+
+void Client::SetNotificationWindow(HWND window) {
+  m_pImpl->SetNotificationWindow(window);
+}
+
+bool Client::IsSession(DWORD session_id) const {
+  return m_pImpl->IsSession(session_id);
 }

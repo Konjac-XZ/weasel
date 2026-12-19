@@ -32,12 +32,16 @@ enum WEASEL_IPC_COMMAND {
   WEASEL_IPC_SELECT_CANDIDATE_ON_CURRENT_PAGE,
   WEASEL_IPC_HIGHLIGHT_CANDIDATE_ON_CURRENT_PAGE,
   WEASEL_IPC_CHANGE_PAGE,
+  WEASEL_IPC_REFRESH_CONTEXT,
   WEASEL_IPC_LAST_COMMAND
 };
 
 // Posted by WeaselTrayIcon to the server window so that Shell_NotifyIcon runs
 // on the server message thread instead of a pipe worker thread.
 #define WM_WEASEL_SERVICE_NOTIFY (WEASEL_IPC_LAST_COMMAND + 200)
+#define WM_WEASEL_ASYNC_UI (WEASEL_IPC_LAST_COMMAND + 201)
+// Fixed value: adding IPC commands must not renumber the notification protocol.
+#define WM_WEASEL_ASYNC_CLIENT (WM_APP + 0x345)
 
 namespace weasel {
 struct PipeMessage {
@@ -85,6 +89,8 @@ struct RequestHandler {
   virtual void EndMaintenance() {}
   virtual void SetOption(DWORD session_id, const std::string& opt, bool val) {}
   virtual void UpdateColorTheme(BOOL darkMode) {}
+  virtual void ProcessAsyncNotifications() {}
+  virtual bool RefreshContext(DWORD session_id, EatLine eat) { return false; }
 };
 
 // 處理server端回應之物件
@@ -136,6 +142,9 @@ class Client {
   bool HighlightCandidateOnCurrentPage(size_t index);
   // 翻页，backward = true 向前翻，false向后翻
   bool ChangePage(bool backward);
+  bool RefreshContext();
+  void SetNotificationWindow(HWND window);
+  bool IsSession(DWORD session_id) const;
   // 更新输入位置
   void UpdateInputPosition(RECT const& rc);
   // 输入窗口获得焦点

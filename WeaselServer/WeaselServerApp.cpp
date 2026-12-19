@@ -40,6 +40,10 @@ int WeaselServerApp::Run() {
   LOG(INFO) << "candidate UI created";
 
   LOG(INFO) << "initializing Rime handler";
+  const HWND server_window = m_server.GetHWnd();
+  m_handler->SetAsyncWakeup([server_window]() {
+    return !!::PostMessage(server_window, WM_WEASEL_ASYNC_UI, 0, 0);
+  });
   m_handler->Initialize();
   LOG(INFO) << "Rime handler initialized";
   m_handler->OnUpdateUI([this]() { tray_icon.RequestRefresh(); });
@@ -57,7 +61,6 @@ int WeaselServerApp::Run() {
   LOG(INFO) << "IPC message loop returned: " << ret;
 
   tray_icon.DisableRefresh();
-  m_handler->Finalize();
   m_ui.Destroy();
   tray_icon.RemoveIcon();
   win_sparkle_cleanup();

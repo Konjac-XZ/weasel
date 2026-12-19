@@ -4,6 +4,7 @@
 #include <WeaselConstants.h>
 #include <WeaselStyleColor.h>
 #include <WeaselUtility.h>
+#include <WeaselAsync.h>
 
 #include <filesystem>
 #include <map>
@@ -17,6 +18,33 @@
 using namespace weasel;
 
 static RimeApi* rime_api;
+
+// Unchanged releases preserve key-down work. If a release re-runs a plugin
+// (for example chord_composer), give that new work its own generation before
+// it captures a ticket, rather than cancelling it after process_key returns.
+struct KeyReleaseCaptureScope {
+  KeyReleaseCaptureScope(RimeSessionId session, bool release)
+      : session(session), previous(active) {
+    active = release ? this : nullptr;
+  }
+  ~KeyReleaseCaptureScope() { active = previous; }
+  inline static thread_local KeyReleaseCaptureScope* active = nullptr;
+  RimeSessionId session;
+  bool captured = false;
+  KeyReleaseCaptureScope* previous;
+};
+
+// Option changes can synchronously re-run translators *before* librime emits
+// its option notification. Bind the actual target and cancel old jobs first.
+static void SetRimeOption(RimeSessionId session,
+                          const char* option,
+                          Bool value) {
+  if (!session)
+    return;
+  EngineSessionScope scope(session);
+  AsyncUI::instance().Advance(session);
+  rime_api->set_option(session, option, value);
+}
 WeaselSessionId _GenerateNewWeaselSessionId(SessionStatusMap sm, DWORD pid) {
   if (sm.empty())
     return (WeaselSessionId)(pid + 1);
@@ -27,7 +55,7 @@ int expand_ibus_modifier(int m) {
   return (m & 0xff) | ((m & 0xff00) << 16);
 }
 
-RimeWithWeaselHandler::RimeWithWeaselHandler(UI* ui)
+RimeWithWeaselHandler::RimeWithWeaselHandler(UI* ui, const RimeTraits* traits)
     : m_ui(ui),
       m_active_session(0),
       m_disabled(true),
@@ -49,11 +77,13 @@ RimeWithWeaselHandler::RimeWithWeaselHandler(UI* ui)
   }
   m_pid = (m_pid << (31 - msbit));
   LOG(INFO) << "setting up Rime traits";
-  _Setup();
+  _Setup(traits);
   LOG(INFO) << "RimeWithWeaselHandler constructed";
 }
 
 RimeWithWeaselHandler::~RimeWithWeaselHandler() {
+  AsyncUI::instance().Stop();
+  rime_api->set_notification_handler(nullptr, nullptr);
   m_show_notifications.clear();
   m_session_status_map.clear();
   m_app_options.clear();
@@ -82,7 +112,7 @@ void _RefreshTrayIcon(const RimeSessionId session_id,
     _UpdateUICallback();
 }
 
-void RimeWithWeaselHandler::_Setup() {
+void RimeWithWeaselHandler::_Setup(const RimeTraits* traits) {
   RIME_STRUCT(RimeTraits, weasel_traits);
   std::string shared_dir = wtou8(WeaselSharedDataPath().wstring());
   std::string user_dir = wtou8(WeaselUserDataPath().wstring());
@@ -96,11 +126,35 @@ void RimeWithWeaselHandler::_Setup() {
   weasel_traits.app_name = "rime.weasel";
   std::string log_dir = WeaselLogPath().u8string();
   weasel_traits.log_dir = log_dir.c_str();
-  rime_api->setup(&weasel_traits);
+  rime_api->setup(traits ? const_cast<RimeTraits*>(traits) : &weasel_traits);
+  // Use librime's existing optional module API; no DLL ABI or core patch.
+  static WeaselAsyncApi async_api = {
+      sizeof(WeaselAsyncApi) - sizeof(int),
+      []() { return async_engine_session; },
+      [](RimeSessionId session) -> uint64_t {
+        if (!session || session != async_engine_session)
+          return 0;
+        auto release = KeyReleaseCaptureScope::active;
+        if (release && release->session == session && !release->captured) {
+          AsyncUI::instance().Advance(session);
+          release->captured = true;
+        }
+        return AsyncUI::instance().Capture(session);
+      },
+      [](RimeSessionId session, uint64_t ticket, WeaselAsyncApply apply,
+         WeaselAsyncDispose dispose, void* result) -> Bool {
+        return AsyncUI::instance().Post({session, ticket}, apply, dispose,
+                                        result);
+      }};
+  static RimeModule async_module = {
+      sizeof(RimeModule) - sizeof(int), "weasel_async", []() {}, []() {},
+      []() { return reinterpret_cast<RimeCustomApi*>(&async_api); }};
+  rime_api->register_module(&async_module);
   rime_api->set_notification_handler(&RimeWithWeaselHandler::OnNotify, this);
 }
 
 void RimeWithWeaselHandler::Initialize() {
+  AsyncUI::instance().Start(m_async_wakeup);
   m_disabled = _IsDeployerRunning();
   if (m_disabled) {
     return;
@@ -114,6 +168,7 @@ void RimeWithWeaselHandler::Initialize() {
     m_disabled = true;
     LOG(INFO) << "waiting for Rime maintenance";
     rime_api->join_maintenance_thread();
+    m_disabled = false;
   }
 
   RimeConfig config = {NULL};
@@ -149,6 +204,8 @@ void RimeWithWeaselHandler::Initialize() {
 }
 
 void RimeWithWeaselHandler::Finalize() {
+  // Reject late workers and release accepted payloads before plugin unload.
+  AsyncUI::instance().Stop();
   m_active_session = 0;
   m_disabled = true;
   m_session_status_map.clear();
@@ -173,11 +230,16 @@ DWORD RimeWithWeaselHandler::AddSession(LPWSTR buffer, EatLine eat) {
       return 0;
   }
   RimeSessionId session_id = (RimeSessionId)rime_api->create_session();
+  if (!session_id)
+    return 0;
+  AsyncUI::instance().Advance(to_session_id(m_active_session));
+  AsyncUI::instance().Track(session_id);
+  EngineSessionScope scope(session_id);
   if (m_global_ascii_mode) {
     for (const auto& pair : m_session_status_map) {
       if (pair.first) {
-        rime_api->set_option(session_id, "ascii_mode",
-                             !!pair.second.status.is_ascii_mode);
+        SetRimeOption(session_id, "ascii_mode",
+                      !!pair.second.status.is_ascii_mode);
         break;
       }
     }
@@ -217,15 +279,19 @@ DWORD RimeWithWeaselHandler::AddSession(LPWSTR buffer, EatLine eat) {
 }
 
 DWORD RimeWithWeaselHandler::RemoveSession(WeaselSessionId ipc_id) {
-  if (m_ui)
+  if (m_ui && m_active_session == ipc_id)
     m_ui->Hide();
   if (m_disabled)
     return 0;
+  if (!to_session_id(ipc_id))
+    return 0;
+  AsyncUI::instance().Remove(to_session_id(ipc_id));
   DLOG(INFO) << "Remove session: session_id = " << to_session_id(ipc_id);
   // TODO: force committing? otherwise current composition would be lost
   rime_api->destroy_session(to_session_id(ipc_id));
   m_session_status_map.erase(ipc_id);
-  m_active_session = 0;
+  if (m_active_session == ipc_id)
+    m_active_session = 0;
   return 0;
 }
 
@@ -268,11 +334,31 @@ BOOL RimeWithWeaselHandler::ProcessKeyEvent(KeyEvent keyEvent,
                                             EatLine eat) {
   DLOG(INFO) << "Process key event: keycode = " << keyEvent.keycode
              << ", mask = " << keyEvent.mask << ", ipc_id = " << ipc_id;
-  if (m_disabled)
+  if (m_disabled || !to_session_id(ipc_id))
     return FALSE;
   RimeSessionId session_id = to_session_id(ipc_id);
+  EngineSessionScope scope(session_id);
+  if (m_active_session != ipc_id)
+    AsyncUI::instance().Advance(to_session_id(m_active_session));
+  const bool release = !!(keyEvent.mask & ibus::Modifier::RELEASE_MASK);
+  KeyReleaseCaptureScope release_scope(session_id, release);
+  std::string previous_input;
+  size_t previous_caret = 0;
+  if (!release) {
+    AsyncUI::instance().Advance(session_id);
+  } else {
+    const char* input = rime_api->get_input(session_id);
+    previous_input = input ? input : "";
+    previous_caret = rime_api->get_caret_pos(session_id);
+  }
   Bool handled = rime_api->process_key(session_id, keyEvent.keycode,
                                        expand_ibus_modifier(keyEvent.mask));
+  if (release && !release_scope.captured) {
+    const char* input = rime_api->get_input(session_id);
+    if (previous_input != (input ? input : "") ||
+        previous_caret != rime_api->get_caret_pos(session_id))
+      AsyncUI::instance().Advance(session_id);
+  }
   // vim_mode when keydown only
   if (!handled && !(keyEvent.mask & ibus::Modifier::RELEASE_MASK)) {
     bool isVimBackInCommandMode =
@@ -284,7 +370,7 @@ BOOL RimeWithWeaselHandler::ProcessKeyEvent(KeyEvent keyEvent,
     if (isVimBackInCommandMode &&
         rime_api->get_option(session_id, "vim_mode") &&
         !rime_api->get_option(session_id, "ascii_mode")) {
-      rime_api->set_option(session_id, "ascii_mode", True);
+      SetRimeOption(session_id, "ascii_mode", True);
     }
   }
   _Respond(ipc_id, eat);
@@ -294,18 +380,22 @@ BOOL RimeWithWeaselHandler::ProcessKeyEvent(KeyEvent keyEvent,
 }
 
 void RimeWithWeaselHandler::CommitComposition(WeaselSessionId ipc_id) {
+  EngineSessionScope scope(to_session_id(ipc_id));
   DLOG(INFO) << "Commit composition: ipc_id = " << ipc_id;
   if (m_disabled)
     return;
+  AsyncUI::instance().Advance(to_session_id(ipc_id));
   rime_api->commit_composition(to_session_id(ipc_id));
   _UpdateUI(ipc_id);
   m_active_session = ipc_id;
 }
 
 void RimeWithWeaselHandler::ClearComposition(WeaselSessionId ipc_id) {
+  EngineSessionScope scope(to_session_id(ipc_id));
   DLOG(INFO) << "Clear composition: ipc_id = " << ipc_id;
   if (m_disabled)
     return;
+  AsyncUI::instance().Advance(to_session_id(ipc_id));
   rime_api->clear_composition(to_session_id(ipc_id));
   _UpdateUI(ipc_id);
   m_active_session = ipc_id;
@@ -314,10 +404,12 @@ void RimeWithWeaselHandler::ClearComposition(WeaselSessionId ipc_id) {
 void RimeWithWeaselHandler::SelectCandidateOnCurrentPage(
     size_t index,
     WeaselSessionId ipc_id) {
+  EngineSessionScope scope(to_session_id(ipc_id));
   DLOG(INFO) << "select candidate on current page, ipc_id = " << ipc_id
              << ", index = " << index;
   if (m_disabled)
     return;
+  AsyncUI::instance().Advance(to_session_id(ipc_id));
   rime_api->select_candidate_on_current_page(to_session_id(ipc_id), index);
 }
 
@@ -325,8 +417,10 @@ bool RimeWithWeaselHandler::HighlightCandidateOnCurrentPage(
     size_t index,
     WeaselSessionId ipc_id,
     EatLine eat) {
+  EngineSessionScope scope(to_session_id(ipc_id));
   DLOG(INFO) << "highlight candidate on current page, ipc_id = " << ipc_id
              << ", index = " << index;
+  AsyncUI::instance().Advance(to_session_id(ipc_id));
   bool res = rime_api->highlight_candidate_on_current_page(
       to_session_id(ipc_id), index);
   _Respond(ipc_id, eat);
@@ -337,8 +431,10 @@ bool RimeWithWeaselHandler::HighlightCandidateOnCurrentPage(
 bool RimeWithWeaselHandler::ChangePage(bool backward,
                                        WeaselSessionId ipc_id,
                                        EatLine eat) {
+  EngineSessionScope scope(to_session_id(ipc_id));
   DLOG(INFO) << "change page, ipc_id = " << ipc_id
              << (backward ? "backward" : "foreward");
+  AsyncUI::instance().Advance(to_session_id(ipc_id));
   bool res = rime_api->change_page(to_session_id(ipc_id), backward);
   _Respond(ipc_id, eat);
   _UpdateUI(ipc_id);
@@ -350,15 +446,19 @@ void RimeWithWeaselHandler::FocusIn(DWORD client_caps, WeaselSessionId ipc_id) {
              << ", client_caps = " << client_caps;
   if (m_disabled)
     return;
+  if (m_active_session != ipc_id)
+    AsyncUI::instance().Advance(to_session_id(m_active_session));
   _UpdateUI(ipc_id);
   m_active_session = ipc_id;
 }
 
 void RimeWithWeaselHandler::FocusOut(DWORD param, WeaselSessionId ipc_id) {
   DLOG(INFO) << "Focus out: ipc_id = " << ipc_id;
-  if (m_ui)
+  AsyncUI::instance().Advance(to_session_id(ipc_id));
+  if (m_ui && m_active_session == ipc_id)
     m_ui->Hide();
-  m_active_session = 0;
+  if (m_active_session == ipc_id)
+    m_active_session = 0;
   if (!m_disabled && RIME_API_AVAILABLE(rime_api, cleanup_stale_sessions))
     rime_api->cleanup_stale_sessions();
 }
@@ -373,6 +473,7 @@ void RimeWithWeaselHandler::UpdateInputPosition(RECT const& rc,
   if (m_disabled)
     return;
   if (m_active_session != ipc_id) {
+    AsyncUI::instance().Advance(to_session_id(m_active_session));
     _UpdateUI(ipc_id);
     m_active_session = ipc_id;
   }
@@ -382,6 +483,7 @@ std::string RimeWithWeaselHandler::m_message_type;
 std::string RimeWithWeaselHandler::m_message_value;
 std::string RimeWithWeaselHandler::m_message_label;
 std::string RimeWithWeaselHandler::m_option_name;
+RimeSessionId RimeWithWeaselHandler::m_message_session = 0;
 std::mutex RimeWithWeaselHandler::m_notifier_mutex;
 
 void RimeWithWeaselHandler::OnNotify(void* context_object,
@@ -393,19 +495,28 @@ void RimeWithWeaselHandler::OnNotify(void* context_object,
       reinterpret_cast<RimeWithWeaselHandler*>(context_object);
   if (!self || !message_type || !message_value)
     return;
+  if (!strcmp(message_type, "property")) {
+    // Exact reserved key, nonempty opaque value (bare or URL-query payload).
+    // Never read Context or UI from this callback; Service::Notify holds a
+    // lock.
+    const char prefix[] = "_refresh_ui=";
+    if (!strncmp(message_value, prefix, sizeof(prefix) - 1) &&
+        message_value[sizeof(prefix) - 1])
+      AsyncUI::instance().Refresh(session_id);
+    return;  // Other properties must not overwrite option/schema notifications.
+  }
+  if (!strcmp(message_type, "schema"))
+    AsyncUI::instance().Advance(session_id);
   std::lock_guard<std::mutex> lock(m_notifier_mutex);
   m_message_type = message_type;
   m_message_value = message_value;
+  m_message_session = session_id;
   if (RIME_API_AVAILABLE(rime_api, get_state_label) &&
       !strcmp(message_type, "option")) {
     Bool state = message_value[0] != '!';
     const char* option_name = message_value + !state;
     m_option_name = option_name;
-    const char* state_label =
-        rime_api->get_state_label(session_id, option_name, state);
-    if (state_label) {
-      m_message_label = std::string(state_label);
-    }
+    // State labels are read later, in the serialized engine access domain.
   }
 }
 
@@ -423,6 +534,14 @@ void RimeWithWeaselHandler::_ReadClientInfo(WeaselSessionId ipc_id,
     if (line == L".")
       break;
     const std::wstring kClientAppKey = L"session.client_app=";
+    const std::wstring kNotifyKey = L"session.notification_window=";
+    if (starts_with(line, kNotifyKey)) {
+      wchar_t* end = nullptr;
+      const auto value = wcstoul(line.c_str() + kNotifyKey.size(), &end, 10);
+      if (end && !*end && value)
+        get_session_status(ipc_id).notification_window =
+            reinterpret_cast<HWND>(static_cast<UINT_PTR>(value));
+    }
     if (starts_with(line, kClientAppKey)) {
       std::wstring lwr = line;
       to_lower(lwr);
@@ -440,15 +559,15 @@ void RimeWithWeaselHandler::_ReadClientInfo(WeaselSessionId ipc_id,
       AppOptions& options(m_app_options[it->first]);
       for (const auto& pair : options) {
         DLOG(INFO) << "set app option: " << pair.first << " = " << pair.second;
-        rime_api->set_option(session_id, pair.first.c_str(), Bool(pair.second));
+        SetRimeOption(session_id, pair.first.c_str(), Bool(pair.second));
       }
     }
   }
   // inline preedit
   bool inline_preedit = session_status.style.inline_preedit;
-  rime_api->set_option(session_id, "inline_preedit", Bool(inline_preedit));
+  SetRimeOption(session_id, "inline_preedit", Bool(inline_preedit));
   // show soft cursor on weasel panel but not inline
-  rime_api->set_option(session_id, "soft_cursor", Bool(!inline_preedit));
+  SetRimeOption(session_id, "soft_cursor", Bool(!inline_preedit));
 }
 
 void RimeWithWeaselHandler::_GetCandidateInfo(CandidateInfo& cinfo,
@@ -487,7 +606,6 @@ void RimeWithWeaselHandler::EndMaintenance() {
     Initialize();
     _UpdateUI(0);
   }
-  m_session_status_map.clear();
 }
 
 void RimeWithWeaselHandler::SetOption(WeaselSessionId ipc_id,
@@ -497,12 +615,12 @@ void RimeWithWeaselHandler::SetOption(WeaselSessionId ipc_id,
   if (!ipc_id) {
     if (m_global_ascii_mode && opt == "ascii_mode") {
       for (auto& pair : m_session_status_map)
-        rime_api->set_option(to_session_id(pair.first), "ascii_mode", val);
+        SetRimeOption(to_session_id(pair.first), "ascii_mode", val);
     } else {
-      rime_api->set_option(to_session_id(m_active_session), opt.c_str(), val);
+      SetRimeOption(to_session_id(m_active_session), opt.c_str(), val);
     }
   } else {
-    rime_api->set_option(to_session_id(ipc_id), opt.c_str(), val);
+    SetRimeOption(to_session_id(ipc_id), opt.c_str(), val);
   }
   // refresh UI (and tray icon) so the option change takes effect immediately,
   // e.g. when toggling ascii_mode from the TSF language bar
@@ -511,6 +629,46 @@ void RimeWithWeaselHandler::SetOption(WeaselSessionId ipc_id,
 
 void RimeWithWeaselHandler::OnUpdateUI(std::function<void()> const& cb) {
   _UpdateUICallback = cb;
+}
+
+void RimeWithWeaselHandler::SetAsyncWakeup(std::function<bool()> wakeup) {
+  m_async_wakeup = std::move(wakeup);
+}
+
+void RimeWithWeaselHandler::ProcessAsyncNotifications() {
+  if (m_disabled)
+    return;
+  AsyncUI::instance().Dispatch(
+      [this](RimeSessionId session) {
+        for (const auto& item : m_session_status_map) {
+          if (item.second.session_id == session)
+            return !!rime_api->find_session(session);
+        }
+        return false;
+      },
+      [this](RimeSessionId session) {
+        // A background session may accept a valid completion, but only the
+        // currently focused session may repaint the shared candidate panel.
+        if (m_active_session && to_session_id(m_active_session) == session) {
+          // Refresh only context/status. There is no unsolicited pipe response
+          // and no consumption of committed text without a TSF edit session.
+          auto window =
+              get_session_status(m_active_session).notification_window;
+          if (window && !::PostMessage(window, WM_WEASEL_ASYNC_CLIENT,
+                                       m_active_session, 0))
+            LOG(WARNING) << "Could not notify async candidate client: "
+                         << GetLastError();
+        }
+      });
+}
+
+bool RimeWithWeaselHandler::RefreshContext(WeaselSessionId ipc_id,
+                                           EatLine eat) {
+  if (m_disabled || !ipc_id || ipc_id != m_active_session ||
+      !to_session_id(ipc_id) || !rime_api->find_session(to_session_id(ipc_id)))
+    return false;
+  RefreshSuppressionScope suppress_refresh;
+  return _Respond(ipc_id, eat, false);
 }
 
 bool RimeWithWeaselHandler::_IsDeployerRunning() {
@@ -523,6 +681,7 @@ bool RimeWithWeaselHandler::_IsDeployerRunning() {
 }
 
 void RimeWithWeaselHandler::_UpdateUI(WeaselSessionId ipc_id) {
+  EngineSessionScope scope(to_session_id(ipc_id));
   // if m_ui nullptr, _UpdateUI meaningless
   if (!m_ui)
     return;
@@ -643,8 +802,7 @@ void RimeWithWeaselHandler::_LoadAppInlinePreeditSet(WeaselSessionId ipc_id,
       AppOptions& options(m_app_options[it->first]);
       for (const auto& pair : options) {
         if (pair.first == "inline_preedit") {
-          rime_api->set_option(session_id, pair.first.c_str(),
-                               Bool(pair.second));
+          SetRimeOption(session_id, pair.first.c_str(), Bool(pair.second));
           session_status.style.inline_preedit = Bool(pair.second);
           found = true;
           break;
@@ -678,6 +836,12 @@ bool RimeWithWeaselHandler::_ShowMessage(Context& ctx, Status& status) {
   std::lock_guard<std::mutex> lock(m_notifier_mutex);
   if (m_message_type.empty() || m_message_value.empty())
     return m_ui->IsCountingDown();
+  if (m_message_type == "option" &&
+      RIME_API_AVAILABLE(rime_api, get_state_label)) {
+    const char* label = rime_api->get_state_label(
+        m_message_session, m_option_name.c_str(), m_message_value[0] != '!');
+    m_message_label = label ? label : "";
+  }
   // show as auxiliary string
   std::wstring& tips(ctx.aux.str);
   bool show_icon = false;
@@ -745,7 +909,10 @@ inline std::string _GetLabelText(const std::vector<Text>& labels,
   return wtou8(std::wstring(buffer));
 }
 
-bool RimeWithWeaselHandler::_Respond(WeaselSessionId ipc_id, EatLine eat) {
+bool RimeWithWeaselHandler::_Respond(WeaselSessionId ipc_id,
+                                     EatLine eat,
+                                     bool consume_commit) {
+  EngineSessionScope scope(to_session_id(ipc_id));
   std::wstring body;
   body.reserve(4096);
   std::vector<const char*> actions;
@@ -754,7 +921,7 @@ bool RimeWithWeaselHandler::_Respond(WeaselSessionId ipc_id, EatLine eat) {
   SessionStatus& session_status = get_session_status(ipc_id);
   RimeSessionId session_id = session_status.session_id;
   RIME_STRUCT(RimeCommit, commit);
-  if (rime_api->get_commit(session_id, &commit)) {
+  if (consume_commit && rime_api->get_commit(session_id, &commit)) {
     actions.push_back("commit");
     std::wstring commit_text_w = escape_string(u8tow(commit.text));
     body.append(L"commit=").append(commit_text_w).append(L"\n");
@@ -786,8 +953,8 @@ bool RimeWithWeaselHandler::_Respond(WeaselSessionId ipc_id, EatLine eat) {
         (session_status.status.is_ascii_mode != status.is_ascii_mode)) {
       for (auto& pair : m_session_status_map) {
         if (pair.first != ipc_id)
-          rime_api->set_option(to_session_id(pair.first), "ascii_mode",
-                               !!status.is_ascii_mode);
+          SetRimeOption(to_session_id(pair.first), "ascii_mode",
+                        !!status.is_ascii_mode);
       }
     }
     session_status.status = status;
@@ -1511,7 +1678,7 @@ void RimeWithWeaselHandler::_UpdateInlinePreeditStatus(WeaselSessionId ipc_id) {
   RimeSessionId session_id = session_status.session_id;
   // set inline_preedit option
   bool inline_preedit = session_status.style.inline_preedit;
-  rime_api->set_option(session_id, "inline_preedit", Bool(inline_preedit));
+  SetRimeOption(session_id, "inline_preedit", Bool(inline_preedit));
   // show soft cursor on weasel panel but not inline
-  rime_api->set_option(session_id, "soft_cursor", Bool(!inline_preedit));
+  SetRimeOption(session_id, "soft_cursor", Bool(!inline_preedit));
 }

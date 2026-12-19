@@ -6,7 +6,8 @@
 #include <WeaselUtility.h>
 
 namespace weasel {
-class PipeServer : public PipeChannel<DWORD, PipeMessage> {
+class PipeServer : public PipeChannel<DWORD, PipeMessage>,
+                   public std::enable_shared_from_this<PipeServer> {
  public:
   using ServerRunner = std::function<void()>;
   using Respond = std::function<void(Msg)>;
@@ -28,10 +29,35 @@ using namespace weasel;
 
 extern CAppModule _Module;
 
-ServerImpl::ServerImpl()
+static std::mutex g_api_mutex;
+static constexpr UINT_PTR kAsyncUITimer = WM_WEASEL_ASYNC_UI;
+
+LRESULT ServerImpl::OnAsyncUI(UINT uMsg,
+                              WPARAM wParam,
+                              LPARAM lParam,
+                              BOOL& bHandled) {
+  if (uMsg == WM_TIMER && wParam != kAsyncUITimer) {
+    bHandled = FALSE;
+    return 0;
+  }
+  // A pipe worker can be waiting for this window while holding the API lock.
+  // Never block the window thread on that lock (including during shutdown).
+  std::unique_lock<std::mutex> lock(g_api_mutex, std::try_to_lock);
+  if (!lock.owns_lock()) {
+    SetTimer(kAsyncUITimer, 10);
+    return 0;
+  }
+  KillTimer(kAsyncUITimer);
+  if (m_pRequestHandler)
+    m_pRequestHandler->ProcessAsyncNotifications();
+  return 0;
+}
+
+ServerImpl::ServerImpl(std::wstring pipe_name)
     : m_pRequestHandler(NULL),
       m_darkMode(IsUserDarkMode()),
-      channel(std::make_unique<PipeServer>(GetPipeName(), sa.get_attr())) {
+      channel(
+          std::make_shared<PipeServer>(std::move(pipe_name), sa.get_attr())) {
   m_hUser32Module = GetModuleHandle(_T("user32.dll"));
 }
 
@@ -42,6 +68,10 @@ ServerImpl::~ServerImpl() {
 void ServerImpl::_Finailize() {
   if (pipeThread != nullptr) {
     pipeThread->interrupt();
+    do {
+      // Cover the race between the interruption point and ConnectNamedPipe.
+      CancelSynchronousIo(pipeThread->native_handle());
+    } while (!pipeThread->timed_join(boost::posix_time::milliseconds(10)));
     pipeThread = nullptr;
   } else {
     // avoid finalize again
@@ -57,6 +87,13 @@ LRESULT ServerImpl::OnColorChange(UINT uMsg,
                                   WPARAM wParam,
                                   LPARAM lParam,
                                   BOOL& bHandled) {
+  std::unique_lock<std::mutex> lock(g_api_mutex, std::try_to_lock);
+  if (!lock.owns_lock()) {
+    PostMessage(WM_DWMCOLORIZATIONCOLORCHANGED);
+    return 0;
+  }
+  if (!m_pRequestHandler || *m_stopping)
+    return 0;
   if (IsUserDarkMode() != m_darkMode) {
     m_darkMode = IsUserDarkMode();
     m_pRequestHandler->UpdateColorTheme(m_darkMode);
@@ -100,10 +137,8 @@ LRESULT ServerImpl::OnEndSystemSession(UINT uMsg,
                                        WPARAM wParam,
                                        LPARAM lParam,
                                        BOOL& bHandled) {
-  if (m_pRequestHandler) {
-    m_pRequestHandler->Finalize();
-    m_pRequestHandler = nullptr;
-  }
+  if (wParam)
+    Stop();  // Run() finalizes only after pending API calls leave the lock.
   return 0;
 }
 
@@ -111,6 +146,20 @@ LRESULT ServerImpl::OnCommand(UINT uMsg,
                               WPARAM wParam,
                               LPARAM lParam,
                               BOOL& bHandled) {
+  std::unique_lock<std::mutex> lock(g_api_mutex, std::try_to_lock);
+  if (!lock.owns_lock()) {
+    PostMessage(uMsg, wParam, lParam);
+    return 0;
+  }
+  return DispatchCommand(uMsg, wParam, lParam, bHandled);
+}
+
+LRESULT ServerImpl::DispatchCommand(UINT uMsg,
+                                    WPARAM wParam,
+                                    LPARAM lParam,
+                                    BOOL& bHandled) {
+  if (!m_pRequestHandler || *m_stopping)
+    return 0;
   UINT uID = LOWORD(wParam);
   switch (uID) {
     case ID_WEASELTRAY_ENABLE_ASCII:
@@ -148,7 +197,7 @@ DWORD ServerImpl::OnCommand(WEASEL_IPC_COMMAND uMsg,
                             DWORD wParam,
                             DWORD lParam) {
   BOOL handled = TRUE;
-  OnCommand(uMsg, wParam, lParam, handled);
+  DispatchCommand(uMsg, wParam, lParam, handled);
   return handled;
 }
 
@@ -178,8 +227,6 @@ int ServerImpl::Stop() {
   return 0;
 }
 
-static std::mutex g_api_mutex;
-
 int ServerImpl::Run() {
   // This workaround causes a VC internal error:
   // void PipeServer::Listen(ServerHandler handler);
@@ -187,17 +234,42 @@ int ServerImpl::Run() {
   // auto handler = boost::bind(&ServerImpl::HandlePipeMessage, this);
   // auto listener = boost::bind(&PipeServer::Listen, channel.get(), handler);
   //
-  auto listener = [this](PipeMessage msg, PipeServer::Respond resp) -> void {
-    std::lock_guard guard(g_api_mutex);
-    HandlePipeMessage(msg, resp);
+  auto listener = [this, stopping = m_stopping](
+                      PipeMessage msg, PipeServer::Respond resp) -> void {
+    DWORD result = 0;
+    {
+      std::lock_guard guard(g_api_mutex);
+      if (*stopping)
+        return;
+      result = HandlePipeMessage(msg);
+    }
+    // The response buffer is thread-local and complete. A stalled client's
+    // WriteFile/FlushFileBuffers must never retain the engine lock. The pipe
+    // worker owns its channel; after stopping it cannot access ServerImpl.
+    resp(result);
   };
   pipeThread = std::make_unique<boost::thread>(
-      [this, &listener]() { channel->Listen(listener); });
+      [this, listener]() { channel->Listen(listener); });
 
   CMessageLoop theLoop;
   _Module.AddMessageLoop(&theLoop);
   int nRet = theLoop.Run();
   _Module.RemoveMessageLoop();
+  *m_stopping = true;
+  KillTimer(kAsyncUITimer);
+  // Existing workers may be waiting for sent window messages while holding
+  // the API lock. Dispatch those messages while waiting; never block the UI
+  // thread on the lock or unload plugins while a worker still uses librime.
+  std::unique_lock<std::mutex> lock(g_api_mutex, std::defer_lock);
+  while (!lock.try_lock()) {
+    MSG message;
+    PeekMessage(&message, nullptr, 0, 0, PM_NOREMOVE);
+    Sleep(1);
+  }
+  if (m_pRequestHandler) {
+    m_pRequestHandler->Finalize();
+    m_pRequestHandler = nullptr;
+  }
   return nRet;
 }
 
@@ -390,9 +462,8 @@ DWORD ServerImpl::OnChangePage(WEASEL_IPC_COMMAND uMsg,
   __result = _result;                     \
   }
 
-template <typename _Resp>
-void ServerImpl::HandlePipeMessage(PipeMessage pipe_msg, _Resp resp) {
-  DWORD result;
+DWORD ServerImpl::HandlePipeMessage(PipeMessage pipe_msg) {
+  DWORD result = 0;
 
   MAP_PIPE_MSG_HANDLE(pipe_msg.Msg, pipe_msg.wParam, pipe_msg.lParam)
   PIPE_MSG_HANDLE(WEASEL_IPC_ECHO, OnEcho)
@@ -412,10 +483,21 @@ void ServerImpl::HandlePipeMessage(PipeMessage pipe_msg, _Resp resp) {
   PIPE_MSG_HANDLE(WEASEL_IPC_HIGHLIGHT_CANDIDATE_ON_CURRENT_PAGE,
                   OnHighlightCandidateOnCurrentPage);
   PIPE_MSG_HANDLE(WEASEL_IPC_CHANGE_PAGE, OnChangePage);
+  PIPE_MSG_HANDLE(WEASEL_IPC_REFRESH_CONTEXT, OnRefreshContext);
   PIPE_MSG_HANDLE(WEASEL_IPC_TRAY_COMMAND, OnCommand);
   END_MAP_PIPE_MSG_HANDLE(result);
 
-  resp(result);
+  return result;
+}
+
+DWORD ServerImpl::OnRefreshContext(WEASEL_IPC_COMMAND uMsg,
+                                   DWORD wParam,
+                                   DWORD lParam) {
+  return m_pRequestHandler &&
+         m_pRequestHandler->RefreshContext(lParam, [this](std::wstring& msg) {
+           *channel << msg;
+           return true;
+         });
 }
 
 PipeServer::PipeServer(std::wstring&& pn_cmd, SECURITY_ATTRIBUTES* s)
@@ -427,8 +509,9 @@ void PipeServer::Listen(ServerHandler const& handler) {
     try {
       boost::this_thread::interruption_point();
       pipe = _ConnectServerPipe(pname);
-      boost::thread th(
-          [&handler, pipe, this] { _ProcessPipeThread(pipe, handler); });
+      boost::thread th([handler, pipe, self = shared_from_this()] {
+        self->_ProcessPipeThread(pipe, handler);
+      });
     } catch (DWORD ex) {
       _FinalizePipe(pipe);
     }

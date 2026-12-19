@@ -30,6 +30,7 @@ struct SessionStatus {
   RimeStatus status;
   bool __synced;
   RimeSessionId session_id;
+  HWND notification_window = nullptr;
 };
 typedef std::map<DWORD, SessionStatus> SessionStatusMap;
 typedef DWORD WeaselSessionId;
@@ -41,7 +42,7 @@ void LoadWeaselUIStyle(RimeConfig* config,
 
 class RimeWithWeaselHandler : public weasel::RequestHandler {
  public:
-  RimeWithWeaselHandler(weasel::UI* ui);
+  RimeWithWeaselHandler(weasel::UI* ui, const RimeTraits* traits = nullptr);
   virtual ~RimeWithWeaselHandler();
   virtual void Initialize();
   virtual void Finalize();
@@ -68,11 +69,14 @@ class RimeWithWeaselHandler : public weasel::RequestHandler {
                          const std::string& opt,
                          bool val);
   virtual void UpdateColorTheme(BOOL darkMode);
+  virtual void ProcessAsyncNotifications();
+  void SetAsyncWakeup(std::function<bool()> wakeup);
+  virtual bool RefreshContext(WeaselSessionId ipc_id, EatLine eat);
 
   void OnUpdateUI(std::function<void()> const& cb);
 
  private:
-  void _Setup();
+  void _Setup(const RimeTraits* traits);
   bool _IsDeployerRunning();
   void _UpdateUI(WeaselSessionId ipc_id);
   void _LoadSchemaSpecificSettings(WeaselSessionId ipc_id,
@@ -80,7 +84,9 @@ class RimeWithWeaselHandler : public weasel::RequestHandler {
   void _LoadAppInlinePreeditSet(WeaselSessionId ipc_id,
                                 bool ignore_app_name = false);
   bool _ShowMessage(weasel::Context& ctx, weasel::Status& status);
-  bool _Respond(WeaselSessionId ipc_id, EatLine eat);
+  bool _Respond(WeaselSessionId ipc_id,
+                EatLine eat,
+                bool consume_commit = true);
   void _ReadClientInfo(WeaselSessionId ipc_id, LPWSTR buffer);
   void _GetCandidateInfo(weasel::CandidateInfo& cinfo, RimeContext& ctx);
   void _GetStatus(weasel::Status& stat,
@@ -92,7 +98,8 @@ class RimeWithWeaselHandler : public weasel::RequestHandler {
   void _UpdateInlinePreeditStatus(WeaselSessionId ipc_id);
 
   RimeSessionId to_session_id(WeaselSessionId ipc_id) {
-    return m_session_status_map[ipc_id].session_id;
+    auto it = m_session_status_map.find(ipc_id);
+    return it != m_session_status_map.end() ? it->second.session_id : 0;
   }
   SessionStatus& get_session_status(WeaselSessionId ipc_id) {
     return m_session_status_map[ipc_id];
@@ -111,6 +118,7 @@ class RimeWithWeaselHandler : public weasel::RequestHandler {
   std::map<std::string, bool> m_show_notifications;
   std::map<std::string, bool> m_show_notifications_base;
   std::function<void()> _UpdateUICallback;
+  std::function<bool()> m_async_wakeup;
 
   static void OnNotify(void* context_object,
                        uintptr_t session_id,
@@ -120,6 +128,7 @@ class RimeWithWeaselHandler : public weasel::RequestHandler {
   static std::string m_message_value;
   static std::string m_message_label;
   static std::string m_option_name;
+  static RimeSessionId m_message_session;
   static std::mutex m_notifier_mutex;
   SessionStatusMap m_session_status_map;
   bool m_current_dark_mode;
