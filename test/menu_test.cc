@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 #include <rime/candidate.h>
 #include <rime/common.h>
+#include <rime/context.h>
 #include <rime/menu.h>
 #include <rime/translation.h>
 
@@ -76,4 +77,49 @@ TEST(RimeMenuTest, RecipeAlphaBeta) {
   EXPECT_EQ("Beta-3", page->candidates[3]->text());
   the<Page> no_more_page(menu.CreatePage(5, 1));
   EXPECT_FALSE(bool(no_more_page));
+}
+
+TEST(RimeMenuTest, DeleteOnlyOriginalTargetOncePerNotification) {
+  Context ctx;
+  ctx.composition().emplace_back(0, 4);
+  auto& segment = ctx.composition().back();
+  segment.menu = New<Menu>();
+  segment.menu->AddTranslation(New<TranslationBeta>());
+  the<Page> page(segment.menu->CreatePage(3, 0));
+  ASSERT_TRUE(page);
+  ASSERT_EQ(3u, page->candidates.size());
+  auto first = page->candidates[0];
+  auto second = page->candidates[1];
+  int notifications = 0;
+  int failed_writes = 0, successful_writes = 0;
+  auto erase = [&] {
+    ++successful_writes;
+    return true;
+  };
+  ctx.delete_notifier().connect([&](Context* c) {
+    EXPECT_FALSE(c->ApplyDeletion(c->GetSelectedCandidate(), [&] {
+      ++failed_writes;
+      return false;
+    }));
+  });
+  ctx.delete_notifier().connect([&](Context* c) {
+    ++notifications;
+    auto selected = c->GetSelectedCandidate();
+    if (selected == first) {
+      EXPECT_FALSE(c->ApplyDeletion(second, erase));
+      EXPECT_TRUE(c->DeleteCandidate(1));
+      EXPECT_FALSE(c->ApplyDeletion(second, erase));
+    }
+    EXPECT_TRUE(c->ApplyDeletion(selected, erase));
+    EXPECT_FALSE(c->ApplyDeletion(selected, erase));
+  });
+  ctx.delete_notifier().connect([&](Context* c) {
+    EXPECT_FALSE(c->ApplyDeletion(c->GetSelectedCandidate(), erase));
+  });
+  EXPECT_FALSE(ctx.DeleteCandidate(3));
+  EXPECT_TRUE(ctx.DeleteCandidate(0));
+  EXPECT_TRUE(ctx.DeleteCandidate(1));
+  EXPECT_EQ(3, notifications);
+  EXPECT_EQ(3, failed_writes);
+  EXPECT_EQ(3, successful_writes);
 }

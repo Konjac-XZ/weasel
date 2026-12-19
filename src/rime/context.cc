@@ -148,12 +148,52 @@ bool Context::Highlight(size_t index) {
   return true;
 }
 
+namespace {
+// A delete observer may replace the menu or initiate another deletion.
+// Keep each request on the callback stack, outside Context's ABI.
+struct Deletion;
+thread_local Deletion* current_deletion = nullptr;
+
+struct Deletion {
+  const Context* context;
+  const Candidate* target;
+  Deletion* previous;
+
+  Deletion(const Context* ctx, const Candidate* candidate)
+      : context(ctx),
+        target(candidate),
+        previous(std::exchange(current_deletion, this)) {}
+  ~Deletion() { current_deletion = previous; }
+};
+}  // namespace
+
+bool Context::ApplyDeletion(const an<Candidate>& candidate,
+                            const function<bool()>& erase) const {
+  for (auto* d = current_deletion; d; d = d->previous) {
+    if (d->context != this)
+      continue;
+    if (!d->target || d->target != candidate.get())
+      return false;
+    d->target = nullptr;
+    if (erase())
+      return true;
+    // Another observer may have the dictionary table needed to encode it.
+    d->target = candidate.get();
+    return false;
+  }
+  return erase();  // Direct calls to the notifier retain their old behavior.
+}
+
 bool Context::DeleteCandidate(size_t index) {
   if (composition_.empty())
     return false;
   Segment& seg(composition_.back());
+  auto target = seg.GetCandidateAt(index);
+  if (!target)
+    return false;
   seg.selected_index = index;
-  DLOG(INFO) << "Deleting candidate: " << seg.GetSelectedCandidate()->text();
+  DLOG(INFO) << "Deleting candidate: " << target->text();
+  Deletion deletion(this, target.get());
   delete_notifier_(this);
   return true;  // CAVEAT: this doesn't mean anything is deleted for sure
 }

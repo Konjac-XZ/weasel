@@ -49,6 +49,10 @@ class RIME_DLL Context {
   // return false if the selected index has not changed
   bool Highlight(size_t index);
   bool DeleteCandidate(size_t index);
+  // Several Memory instances can receive a single request. Only a successful
+  // write consumes the request, and it must target the original candidate.
+  bool ApplyDeletion(const an<Candidate>& candidate,
+                     const function<bool()>& erase) const;
   // return false if there's no candidate for current segment
   bool ConfirmCurrentSelection();
   bool DeleteCurrentSelection();

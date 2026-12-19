@@ -138,12 +138,14 @@ void Memory::OnCommit(Context* ctx) {
 void Memory::OnDeleteEntry(Context* ctx) {
   if (!user_dict_ || user_dict_->readonly() || !ctx || !ctx->HasMenu())
     return;
-  auto phrase =
-      As<Phrase>(Candidate::GetGenuineCandidate(ctx->GetSelectedCandidate()));
-  if (Language::intelligible(phrase, this)) {
-    const DictEntry& entry(phrase->entry());
-    LOG(INFO) << "deleting entry: '" << entry.text << "'.";
-    user_dict_->UpdateEntry(entry, -1);  // mark as deleted in user dict
+  auto selected = ctx->GetSelectedCandidate();
+  auto phrase = As<Phrase>(Candidate::GetGenuineCandidate(selected));
+  if (!Language::intelligible(phrase, this))
+    return;
+  const DictEntry& entry(phrase->entry());
+  if (ctx->ApplyDeletion(
+          selected, [&] { return user_dict_->UpdateEntry(entry, -1); })) {
+    LOG(INFO) << "deleted entry: '" << entry.text << "'.";
     ctx->RefreshNonConfirmedComposition();
   }
 }
