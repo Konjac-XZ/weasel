@@ -50,6 +50,7 @@ struct LevelDbCursor {
 struct LevelDbWrapper {
   leveldb::DB* ptr = nullptr;
   leveldb::WriteBatch batch;
+  bool batch_dirty = false;
 
   leveldb::Status Open(const path& file_path, bool readonly) {
     leveldb::Options options;
@@ -72,6 +73,7 @@ struct LevelDbWrapper {
   bool Update(const string& key, const string& value, bool write_batch) {
     if (write_batch) {
       batch.Put(key, value);
+      batch_dirty = true;
       return true;
     }
     auto status = ptr->Put(leveldb::WriteOptions(), key, value);
@@ -81,13 +83,14 @@ struct LevelDbWrapper {
   bool Erase(const string& key, bool write_batch) {
     if (write_batch) {
       batch.Delete(key);
+      batch_dirty = true;
       return true;
     }
     auto status = ptr->Delete(leveldb::WriteOptions(), key);
     return status.ok();
   }
 
-  void ClearBatch() { batch.Clear(); }
+  void ClearBatch() { batch.Clear(); batch_dirty = false; }
 
   bool CommitBatch() {
     auto status = ptr->Write(leveldb::WriteOptions(), &batch);
@@ -180,14 +183,18 @@ bool LevelDb::Update(const string& key, const string& value) {
   if (!loaded() || readonly())
     return false;
   DLOG(INFO) << "update db entry: " << key << " => " << value;
-  return db_->Update(key, value, in_transaction());
+  bool ok = db_->Update(key, value, in_transaction());
+  if (ok && !in_transaction()) ++revision_;
+  return ok;
 }
 
 bool LevelDb::Erase(const string& key) {
   if (!loaded() || readonly())
     return false;
   DLOG(INFO) << "erase db entry: " << key;
-  return db_->Erase(key, in_transaction());
+  bool ok = db_->Erase(key, in_transaction());
+  if (ok && !in_transaction()) ++revision_;
+  return ok;
 }
 
 bool LevelDb::Backup(const path& snapshot_file) {
@@ -246,6 +253,7 @@ bool LevelDb::Open() {
   readonly_ = false;
   auto status = db_->Open(file_path(), readonly_);
   loaded_ = status.ok();
+  ++revision_;
 
   if (loaded_) {
     string db_name;
@@ -268,6 +276,7 @@ bool LevelDb::OpenReadOnly() {
   readonly_ = true;
   auto status = db_->Open(file_path(), readonly_);
   loaded_ = status.ok();
+  ++revision_;
 
   if (!loaded_) {
     LOG(ERROR) << "Error opening db '" << name() << "' read-only.";
@@ -319,9 +328,11 @@ bool LevelDb::AbortTransaction() {
 bool LevelDb::CommitTransaction() {
   if (!loaded() || !in_transaction())
     return false;
+  bool dirty = db_->batch_dirty;
   bool ok = db_->CommitBatch();
   db_->ClearBatch();
   in_transaction_ = false;
+  if (ok && dirty) ++revision_;
   return ok;
 }
 

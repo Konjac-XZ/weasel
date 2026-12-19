@@ -85,6 +85,7 @@ bool TextDb::Update(const string& key, const string& value) {
     return false;
   DLOG(INFO) << "update db entry: " << key << " => " << value;
   data_[key] = value;
+  ++revision_;
   modified_ = true;
   return true;
 }
@@ -95,6 +96,7 @@ bool TextDb::Erase(const string& key) {
   DLOG(INFO) << "erase db entry: " << key;
   if (data_.erase(key) == 0)
     return false;
+  ++revision_;
   modified_ = true;
   return true;
 }
@@ -149,6 +151,7 @@ bool TextDb::Close() {
 }
 
 void TextDb::Clear() {
+  ++revision_;
   metadata_.clear();
   data_.clear();
 }
@@ -196,6 +199,7 @@ bool TextDb::MetaUpdate(const string& key, const string& value) {
     return false;
   DLOG(INFO) << "update db metadata: " << key << " => " << value;
   metadata_[key] = value;
+  ++revision_;
   modified_ = true;
   return true;
 }

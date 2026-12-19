@@ -418,6 +418,44 @@ size_t UserDictionary::LookupWords(UserDictEntryIterator* result,
   return count;
 }
 
+size_t UserDictionary::LookupWordsFolded(UserDictEntryIterator* result,
+                                       const string& input, bool predictive) {
+  if (!loaded()) return 0;
+  auto fold = [](string s) {
+    for (char& c : s) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    return s;
+  };
+  if (folded_revision_ != db_->revision()) {
+    folded_index_.clear();
+    auto accessor = db_->QueryAll();
+    string key, value;
+    while (accessor && accessor->GetNextRecord(&key, &value)) {
+      auto tab = key.find('\t');
+      if (tab == string::npos) continue;
+      string code = key.substr(0, tab);
+      boost::trim_right(code);
+      folded_index_.emplace(fold(code), std::make_pair(key, value));
+    }
+    folded_revision_ = db_->revision();
+    FetchTickCount();
+  }
+  const string prefix = fold(input);
+  size_t count = 0;
+  for (auto it = folded_index_.lower_bound(prefix);
+       it != folded_index_.end() && boost::starts_with(it->first, prefix); ++it) {
+    if (!predictive && it->first != prefix) continue;
+    string full_code;
+    auto e = CreateDictEntry(it->second.first, it->second.second, tick_ + 1,
+                             1.0, input.size(), &full_code);
+    if (!e) continue;
+    e->custom_code = full_code;  // Learn/delete the original record, not a copy.
+    e->remaining_code_length = it->first.size() - prefix.size();
+    result->Add(std::move(e));
+    ++count;
+  }
+  return count;
+}
+
 bool UserDictionary::UpdateEntry(const DictEntry& entry, int commits) {
   return UpdateEntry(entry, commits, "");
 }
@@ -485,9 +523,16 @@ bool UserDictionary::FetchTickCount() {
 
 bool UserDictionary::NewTransaction() {
   auto db = As<Transactional>(db_);
-  if (!db)
+  if (!db) {
+    // TextDb writes are immediately visible, but its clock is still shared by
+    // the independent native and Lua Memory instances.
+    FetchTickCount();
     return false;
+  }
   CommitPendingTransaction();
+  // Other translators/Lua Memory instances may share this database. Read the
+  // committed clock before starting another batch, never between batch writes.
+  FetchTickCount();
   transaction_time_ = time(NULL);
   return db->BeginTransaction();
 }

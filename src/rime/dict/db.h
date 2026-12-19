@@ -61,6 +61,8 @@ class Db : public Class<Db, const string&> {
   bool loaded() const { return loaded_; }
   bool readonly() const { return readonly_; }
   bool disabled() const { return disabled_; }
+  // In-process invalidation shared by every user of this database object.
+  uint64_t revision() const { return revision_; }
   void disable() { disabled_ = true; }
   void enable() { disabled_ = false; }
 
@@ -70,6 +72,7 @@ class Db : public Class<Db, const string&> {
   bool loaded_ = false;
   bool readonly_ = false;
   bool disabled_ = false;
+  uint64_t revision_ = 0;
 };
 
 class Transactional {

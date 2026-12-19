@@ -67,6 +67,9 @@ class UserDictionary : public Class<UserDictionary, const Ticket&> {
                      size_t limit = 0,
                      string* resume_key = NULL);
   bool UpdateEntry(const DictEntry& entry, int commits);
+  // Opt-in ASCII case-insensitive prefix lookup; original keys are retained.
+  size_t LookupWordsFolded(UserDictEntryIterator* result,
+                          const string& input, bool predictive);
   bool UpdateEntry(const DictEntry& entry,
                    int commits,
                    const string& new_entry_prefix);
@@ -104,6 +107,9 @@ class UserDictionary : public Class<UserDictionary, const Ticket&> {
   hash_map<SyllableId, string> rev_syllabary_;
   TickCount tick_ = 0;
   time_t transaction_time_ = 0;
+  uint64_t folded_revision_ = uint64_t(-1);
+  // Folded code -> original database key and packed value.
+  std::multimap<string, std::pair<string, string>> folded_index_;
 };
 
 class UserDictionaryComponent : public UserDictionary::Component {
