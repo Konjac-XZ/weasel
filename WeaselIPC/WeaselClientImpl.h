@@ -28,7 +28,7 @@ class ClientImpl {
   bool IsSession(DWORD id) const { return id && session_id == id; }
   void UpdateInputPosition(RECT const& rc);
   void FocusIn();
-  void FocusOut();
+  void FocusOut(DWORD reason = 0);
   void TrayCommand(UINT menuId);
   bool GetResponseData(ResponseHandler const& handler);
 
@@ -36,7 +36,7 @@ class ClientImpl {
   void _InitializeClientInfo();
   bool _WriteClientInfo();
 
-  LRESULT _SendMessage(WEASEL_IPC_COMMAND Msg, DWORD wParam, DWORD lParam);
+  DWORD _SendMessage(WEASEL_IPC_COMMAND Msg, DWORD wParam, DWORD lParam);
 
   bool _Connected() const { return channel.Connected(); }
   bool _Active() const { return channel.Connected() && session_id != 0; }

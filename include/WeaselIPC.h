@@ -44,6 +44,10 @@ enum WEASEL_IPC_COMMAND {
 #define WM_WEASEL_ASYNC_CLIENT (WM_APP + 0x345)
 
 namespace weasel {
+// FOCUS_OUT normally carries zero. A TSF document can change while the
+// foreground thread, keyboard focus, and IPC session all stay the same.
+constexpr DWORD kDocumentChanged = 1;
+
 struct PipeMessage {
   WEASEL_IPC_COMMAND Msg;
   DWORD wParam;
@@ -151,6 +155,7 @@ class Client {
   void FocusIn();
   // 输入窗口失去焦点
   void FocusOut();
+  void NotifyDocumentChange();
   // 托盤菜單
   void TrayCommand(UINT menuId);
   // 读取server返回的数据

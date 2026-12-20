@@ -1,4 +1,4 @@
-﻿#include "stdafx.h"
+#include "stdafx.h"
 #include "WeaselClientImpl.h"
 #include <StringAlgorithm.hpp>
 
@@ -14,18 +14,21 @@ ClientImpl::~ClientImpl() {
     Disconnect();
 }
 
-// http://stackoverflow.com/questions/557081/how-do-i-get-the-hmodule-for-the-currently-executing-code
-HMODULE GetCurrentModule() {  // NB: XP+ solution!
-  HMODULE hModule = NULL;
-  GetModuleHandleEx(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                    (LPCTSTR)GetCurrentModule, &hModule);
-
-  return hModule;
+// TSF has process-lifetime callbacks. Keep its existing loader reference,
+// but acquire it only once, not for every client or activation.
+static HMODULE GetCurrentModule() {
+  static const HMODULE module = [] {
+    HMODULE handle = nullptr;
+    GetModuleHandleEx(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                      (LPCTSTR)GetCurrentModule, &handle);
+    return handle;
+  }();
+  return module;
 }
 
 void ClientImpl::_InitializeClientInfo() {
   // get app name
-  WCHAR exe_path[MAX_PATH] = {0};
+  WCHAR exe_path[MAX_PATH + 1] = {0};
   GetModuleFileName(NULL, exe_path, MAX_PATH);
   std::wstring path = exe_path;
   size_t separator_pos = path.find_last_of(L"\\/");
@@ -35,7 +38,9 @@ void ClientImpl::_InitializeClientInfo() {
     app_name = path;
   to_lower(app_name);
   // determine client type
-  GetModuleFileName(GetCurrentModule(), exe_path, MAX_PATH);
+  const auto module = GetCurrentModule();
+  if (!module || !GetModuleFileName(module, exe_path, MAX_PATH))
+    return;
   path = exe_path;
   to_lower(path);
   is_ime = ends_with(path, L".ime");
@@ -81,19 +86,17 @@ bool ClientImpl::ClearComposition() {
 }
 
 bool ClientImpl::SelectCandidateOnCurrentPage(size_t index) {
-  if (!_Active())
+  if (!_Active() || index > MAXDWORD)
     return false;
-  LRESULT ret = _SendMessage(WEASEL_IPC_SELECT_CANDIDATE_ON_CURRENT_PAGE, index,
-                             session_id);
-  return ret != 0;
+  return _SendMessage(WEASEL_IPC_SELECT_CANDIDATE_ON_CURRENT_PAGE,
+                      static_cast<DWORD>(index), session_id) != 0;
 }
 
 bool ClientImpl::HighlightCandidateOnCurrentPage(size_t index) {
-  if (!_Active())
+  if (!_Active() || index > MAXDWORD)
     return false;
-  LRESULT ret = _SendMessage(WEASEL_IPC_HIGHLIGHT_CANDIDATE_ON_CURRENT_PAGE,
-                             index, session_id);
-  return ret != 0;
+  return _SendMessage(WEASEL_IPC_HIGHLIGHT_CANDIDATE_ON_CURRENT_PAGE,
+                      static_cast<DWORD>(index), session_id) != 0;
 }
 
 bool ClientImpl::ChangePage(bool backward) {
@@ -134,8 +137,9 @@ void ClientImpl::FocusIn() {
   _SendMessage(WEASEL_IPC_FOCUS_IN, client_caps, session_id);
 }
 
-void ClientImpl::FocusOut() {
-  _SendMessage(WEASEL_IPC_FOCUS_OUT, 0, session_id);
+void ClientImpl::FocusOut(DWORD reason) {
+  if (_Active())
+    _SendMessage(WEASEL_IPC_FOCUS_OUT, reason, session_id);
 }
 
 void ClientImpl::TrayCommand(UINT menuId) {
@@ -147,12 +151,14 @@ void ClientImpl::StartSession() {
     return;
 
   _WriteClientInfo();
-  UINT ret = _SendMessage(WEASEL_IPC_START_SESSION, 0, 0);
-  session_id = ret;
+  session_id = _SendMessage(WEASEL_IPC_START_SESSION, 0, 0);
 }
 
 void ClientImpl::EndSession() {
-  _SendMessage(WEASEL_IPC_END_SESSION, 0, session_id);
+  // TSF may tear down a partially initialized service before it ever
+  // contacted Weasel. Do not open a pipe to close a nonexistent session.
+  if (session_id)
+    _SendMessage(WEASEL_IPC_END_SESSION, 0, session_id);
   session_id = 0;
 }
 
@@ -170,8 +176,7 @@ bool ClientImpl::Echo() {
   if (!_Active())
     return false;
 
-  UINT serverEcho = _SendMessage(WEASEL_IPC_ECHO, 0, session_id);
-  return (serverEcho == session_id);
+  return _SendMessage(WEASEL_IPC_ECHO, 0, session_id) == session_id;
 }
 
 bool ClientImpl::GetResponseData(ResponseHandler const& handler) {
@@ -199,9 +204,9 @@ bool ClientImpl::_WriteClientInfo() {
   return true;
 }
 
-LRESULT ClientImpl::_SendMessage(WEASEL_IPC_COMMAND Msg,
-                                 DWORD wParam,
-                                 DWORD lParam) {
+DWORD ClientImpl::_SendMessage(WEASEL_IPC_COMMAND Msg,
+                               DWORD wParam,
+                               DWORD lParam) {
   try {
     PipeMessage req{Msg, wParam, lParam};
     return channel.Transact(req);
@@ -263,6 +268,10 @@ void Client::FocusIn() {
 
 void Client::FocusOut() {
   m_pImpl->FocusOut();
+}
+
+void Client::NotifyDocumentChange() {
+  m_pImpl->FocusOut(kDocumentChanged);
 }
 
 void Client::StartSession() {

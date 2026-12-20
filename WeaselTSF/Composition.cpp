@@ -10,7 +10,8 @@ class CStartCompositionEditSession : public CEditSession {
   CStartCompositionEditSession(com_ptr<WeaselTSF> pTextService,
                                com_ptr<ITfContext> pContext,
                                BOOL fCUASWorkaroundEnabled)
-      : CEditSession(pTextService, pContext) {
+      : CEditSession(pTextService, pContext),
+        _generation(pTextService->_asyncGeneration) {
     _fCUASWorkaroundEnabled = fCUASWorkaroundEnabled;
   }
 
@@ -19,27 +20,41 @@ class CStartCompositionEditSession : public CEditSession {
 
  private:
   BOOL _fCUASWorkaroundEnabled;
+  const UINT_PTR _generation;
 };
 
 STDMETHODIMP CStartCompositionEditSession::DoEditSession(TfEditCookie ec) {
-  HRESULT hr = E_FAIL;
+  const auto current = [&] {
+    return _generation == _pTextService->_asyncGeneration &&
+           _pContext == _pTextService->_pEditSessionContext &&
+           _pTextService->_pThreadMgr && !_pTextService->_deactivating;
+  };
+  if (!current())
+    return S_OK;
   com_ptr<ITfInsertAtSelection> pInsertAtSelection;
   com_ptr<ITfRange> pRangeComposition;
   if (_pContext->QueryInterface(IID_ITfInsertAtSelection,
-                                (LPVOID*)&pInsertAtSelection) != S_OK)
-    return hr;
+                                (LPVOID*)&pInsertAtSelection) != S_OK ||
+      !pInsertAtSelection || !current())
+    return E_FAIL;
   if (pInsertAtSelection->InsertTextAtSelection(ec, TF_IAS_QUERYONLY, NULL, 0,
-                                                &pRangeComposition) != S_OK)
-    return hr;
+                                                &pRangeComposition) != S_OK ||
+      !pRangeComposition || !current())
+    return E_FAIL;
 
   com_ptr<ITfContextComposition> pContextComposition;
   com_ptr<ITfComposition> pComposition;
   if (_pContext->QueryInterface(IID_ITfContextComposition,
-                                (LPVOID*)&pContextComposition) != S_OK)
-    return hr;
-  if ((pContextComposition->StartComposition(
-           ec, pRangeComposition, _pTextService, &pComposition) == S_OK) &&
-      (pComposition != NULL)) {
+                                (LPVOID*)&pContextComposition) != S_OK ||
+      !pContextComposition || !current())
+    return E_FAIL;
+  const auto hr = pContextComposition->StartComposition(
+      ec, pRangeComposition, _pTextService, &pComposition);
+  if (hr == S_OK && pComposition) {
+    if (!current()) {
+      pComposition->EndComposition(ec);
+      return S_OK;
+    }
     _pTextService->_SetComposition(pComposition);
 
     /* set selection */
@@ -48,12 +63,15 @@ STDMETHODIMP CStartCompositionEditSession::DoEditSession(TfEditCookie ec) {
     tfSelection.range = pRangeComposition;
     tfSelection.style.ase = TF_AE_NONE;
     tfSelection.style.fInterimChar = FALSE;
+    if (!current() || !_pTextService->_IsCurrentComposition(pComposition))
+      return S_OK;
     _pContext->SetSelection(ec, 1, &tfSelection);
 
     // The old composition's range is still visible while its asynchronous
     // end session is pending. Position only after the new composition has
     // actually been created, not from the response handler's stale range.
-    _pTextService->_UpdateCompositionWindow(_pContext, ec);
+    if (current() && _pTextService->_IsCurrentComposition(pComposition))
+      _pTextService->_UpdateCompositionWindow(_pContext, ec);
   }
 
   return hr;
@@ -104,19 +122,16 @@ STDMETHODIMP CEndCompositionEditSession::DoEditSession(TfEditCookie ec) {
   if (!_pTextService || !_pContext)
     return S_OK;
 
-  _pTextService->_ClearCompositionDisplayAttributes(ec, _pContext);
-
+  // A delayed grant belongs entirely to the old document. Never ask the
+  // service for its current range, which can now belong to another document.
   com_ptr<ITfRange> pCompositionRange;
-  if (_clear && _pComposition->GetRange(&pCompositionRange) == S_OK)
-    pCompositionRange->SetText(ec, 0, L"", 0);
-
-  // Drop ownership before EndComposition(). Some applications notify
-  // OnCompositionTerminated synchronously while the old composition ends.
-  // Keeping it as the current composition makes that normal notification
-  // look like an external abort and can clear a new Rime composition during
-  // auto-commit.
-  if (_pTextService && _pTextService->_IsCurrentComposition(_pComposition))
-    _pTextService->_FinalizeComposition();
+  if (_pComposition->GetRange(&pCompositionRange) == S_OK &&
+      pCompositionRange) {
+    _pTextService->_ClearCompositionDisplayAttributes(ec, _pContext,
+                                                      pCompositionRange);
+    if (_clear)
+      pCompositionRange->SetText(ec, 0, L"", 0);
+  }
   _pComposition->EndComposition(ec);
   return S_OK;
 }
@@ -128,15 +143,23 @@ void WeaselTSF::_EndComposition(com_ptr<ITfContext> pContext,
   CEndCompositionEditSession* pEditSession;
   HRESULT hr;
   com_ptr<ITfComposition> pComposition = _pComposition;
+  const auto client_id = _tfClientId;
 
+  if (!pContext || pContext != _pEditSessionContext)
+    return;
+  // Drop ownership before calling the host. Ending the old composition can
+  // be deferred or can synchronously reenter OnCompositionTerminated.
+  _FinalizeComposition();
   if (endUI)
     _cand->EndUI();
+  if (!pComposition)
+    return;
   if ((pEditSession = new CEndCompositionEditSession(
            this, pContext, pComposition, clear)) != NULL) {
     if (ec != TF_INVALID_COOKIE)
       pEditSession->DoEditSession(ec);
     else
-      pContext->RequestEditSession(_tfClientId, pEditSession,
+      pContext->RequestEditSession(client_id, pEditSession,
                                    TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hr);
     pEditSession->Release();
   }
@@ -150,7 +173,8 @@ class CGetTextExtentEditSession : public CEditSession {
                             com_ptr<ITfContextView> pContextView,
                             com_ptr<ITfComposition> pComposition,
                             bool enhancedPosition)
-      : CEditSession(pTextService, pContext) {
+      : CEditSession(pTextService, pContext),
+        _generation(pTextService->_asyncGeneration) {
     _pContextView = pContextView;
     _pComposition = pComposition;
     _enhancedPosition = enhancedPosition;
@@ -162,31 +186,33 @@ class CGetTextExtentEditSession : public CEditSession {
  private:
   com_ptr<ITfContextView> _pContextView;
   com_ptr<ITfComposition> _pComposition;
+  const UINT_PTR _generation;
   bool _enhancedPosition;
 };
 
 STDMETHODIMP CGetTextExtentEditSession::DoEditSession(TfEditCookie ec) {
-  com_ptr<ITfInsertAtSelection> pInsertAtSelection;
-  com_ptr<ITfRange> pRangeComposition;
-  ITfRange* pRange;
+  // A deferred read lock can arrive after a focus change or the start of
+  // another composition in the very same client session.
+  const auto current = [&] {
+    return _generation == _pTextService->_asyncGeneration &&
+           _pContext == _pTextService->_pEditSessionContext &&
+           _pComposition == _pTextService->_pComposition;
+  };
+  if (!current())
+    return S_OK;
+  com_ptr<ITfRange> pRange;
   RECT rc;
   BOOL fClipped;
-  TF_SELECTION selection;
-  ULONG nSelection;
-
-  if (FAILED(_pContext->QueryInterface(IID_ITfInsertAtSelection,
-                                       (LPVOID*)&pInsertAtSelection)))
-    return E_FAIL;
-  if (FAILED(_pContext->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &selection,
-                                     &nSelection)))
-    return E_FAIL;
-
-  if (_pComposition != nullptr && _pComposition->GetRange(&pRange) == S_OK) {
+  if (_pComposition && _pComposition->GetRange(&pRange) == S_OK && pRange) {
     pRange->Collapse(ec, TF_ANCHOR_START);
   } else {
-    // composition end
-    // note: selection.range is always an empty range
-    pRange = selection.range;
+    TF_SELECTION selection{};
+    ULONG count = 0;
+    const auto hr = _pContext->GetSelection(ec, TF_DEFAULT_SELECTION, 1,
+                                            &selection, &count);
+    pRange.Attach(selection.range);
+    if (hr != S_OK || count != 1 || !pRange)
+      return E_FAIL;
   }
 
   if ((_pContextView->GetTextExt(ec, pRange, &rc, &fClipped)) == S_OK &&
@@ -213,7 +239,8 @@ STDMETHODIMP CGetTextExtentEditSession::DoEditSession(TfEditCookie ec) {
         rc.bottom += offsety;
       }
     }
-    _pTextService->_SetCompositionPosition(rc);
+    if (current())
+      _pTextService->_SetCompositionPosition(rc);
   }
   return S_OK;
 }
@@ -222,7 +249,9 @@ STDMETHODIMP CGetTextExtentEditSession::DoEditSession(TfEditCookie ec) {
 BOOL WeaselTSF::_UpdateCompositionWindow(com_ptr<ITfContext> pContext,
                                          TfEditCookie ec) {
   com_ptr<ITfContextView> pContextView;
-  if (pContext->GetActiveView(&pContextView) != S_OK)
+  if (!pContext || pContext != _pEditSessionContext ||
+      pContext->GetActiveView(&pContextView) != S_OK || !pContextView ||
+      pContext != _pEditSessionContext)
     return FALSE;
   com_ptr<CGetTextExtentEditSession> pEditSession;
   pEditSession.Attach(
@@ -289,9 +318,11 @@ STDMETHODIMP CInlinePreeditEditSession::DoEditSession(TfEditCookie ec) {
   std::wstring preedit = _context->preedit.str;
 
   com_ptr<ITfRange> pRangeComposition;
-  if (_pComposition == nullptr)
+  if (!_pTextService->_IsCurrentComposition(_pComposition))
     return E_FAIL;
-  if ((_pComposition->GetRange(&pRangeComposition)) != S_OK)
+  if (_pComposition->GetRange(&pRangeComposition) != S_OK ||
+      !pRangeComposition ||
+      !_pTextService->_IsCurrentComposition(_pComposition))
     return E_FAIL;
 
   if ((pRangeComposition->SetText(ec, 0, preedit.c_str(),
@@ -368,9 +399,10 @@ STDMETHODIMP CInsertTextEditSession::DoEditSession(TfEditCookie ec) {
   TF_SELECTION tfSelection;
   HRESULT hRet = S_OK;
 
-  if (_pComposition == nullptr)
+  if (!_pTextService->_IsCurrentComposition(_pComposition))
     return E_FAIL;
-  if (FAILED(_pComposition->GetRange(&pRange)))
+  if (FAILED(_pComposition->GetRange(&pRange)) || !pRange ||
+      !_pTextService->_IsCurrentComposition(_pComposition))
     return E_FAIL;
 
   if (FAILED(pRange->SetText(ec, 0, _text.c_str(),

@@ -37,6 +37,8 @@ set_tests_properties(async-ui PROPERTIES TIMEOUT 60)
 
 add_executable(TestTsfEdits TestTsfEdits.cpp
   "${WEASEL_ROOT}/WeaselTSF/EditSession.cpp"
+  "${WEASEL_ROOT}/WeaselTSF/ThreadMgrEventSink.cpp"
+  "${WEASEL_ROOT}/WeaselTSF/TextEditSink.cpp"
   "${WEASEL_ROOT}/WeaselTSF/KeyEventSink.cpp")
 target_compile_definitions(TestTsfEdits PRIVATE UNICODE _UNICODE)
 target_include_directories(TestTsfEdits PRIVATE
@@ -49,7 +51,43 @@ target_link_libraries(TestTsfEdits PRIVATE
   gdi32 user32 uuid ole32 oleaut32)
 target_compile_options(TestTsfEdits PRIVATE /utf-8 /EHsc)
 add_test(NAME tsf-edits COMMAND TestTsfEdits)
-set_tests_properties(tsf-edits PROPERTIES TIMEOUT 30)
+
+add_executable(TestCandidateList TestCandidateList.cpp
+  "${WEASEL_ROOT}/WeaselTSF/CandidateList.cpp")
+target_compile_definitions(TestCandidateList PRIVATE UNICODE _UNICODE)
+target_include_directories(TestCandidateList PRIVATE
+  "${WEASEL_ROOT}/include" "${WEASEL_ROOT}/WeaselTSF" "${BOOST_ROOT}")
+target_link_directories(TestCandidateList PRIVATE "${BOOST_ROOT}/stage/lib")
+target_link_libraries(TestCandidateList PRIVATE
+  "${WEASEL_ROOT}/msbuild/Release/${WEASEL_PLATFORM}/WeaselIPC.lib"
+  "${WEASEL_ROOT}/msbuild/Release/${WEASEL_PLATFORM}/WeaselUI.lib"
+  imm32 usp10 d2d1 dwrite d3d11 dxgi dcomp shcore version shell32 advapi32
+  gdi32 user32 uuid ole32 oleaut32)
+target_compile_options(TestCandidateList PRIVATE /utf-8 /EHsc)
+add_test(NAME tsf-candidate-list COMMAND TestCandidateList)
+set_tests_properties(tsf-edits tsf-candidate-list PROPERTIES TIMEOUT 30)
+
+add_executable(TestCompartment TestCompartment.cpp)
+target_compile_definitions(TestCompartment PRIVATE UNICODE _UNICODE)
+target_include_directories(TestCompartment PRIVATE "${WEASEL_ROOT}/WeaselTSF")
+target_compile_options(TestCompartment PRIVATE /utf-8 /EHsc)
+target_link_libraries(TestCompartment PRIVATE uuid ole32 oleaut32)
+add_test(NAME tsf-compartment COMMAND TestCompartment)
+set_tests_properties(tsf-compartment PROPERTIES TIMEOUT 30)
+
+option(WEASEL_TEST_TSF_MODULE "Test the matching TSF DLL built by MSBuild" OFF)
+if(WEASEL_TEST_TSF_MODULE)
+  if(WEASEL_PLATFORM STREQUAL "Win32")
+    set(TSF_MODULE "${WEASEL_ROOT}/output/weasel.dll")
+  else()
+    set(TSF_MODULE "${WEASEL_ROOT}/output/weasel${WEASEL_PLATFORM}.dll")
+  endif()
+  add_executable(TestTsfLifetime TestTsfLifetime.cpp)
+  target_compile_options(TestTsfLifetime PRIVATE /utf-8 /EHsc)
+  target_link_libraries(TestTsfLifetime PRIVATE ole32 uuid)
+  add_test(NAME tsf-lifetime COMMAND TestTsfLifetime "${TSF_MODULE}")
+  set_tests_properties(tsf-lifetime PROPERTIES TIMEOUT 30)
+endif()
 
 # Opt-in microbenchmark. The DLL and plugin workload are intentionally absent.
 add_executable(AsyncQueueBenchmark EXCLUDE_FROM_ALL QueueBenchmark.cpp)

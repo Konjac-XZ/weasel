@@ -150,11 +150,10 @@ class WeaselTSF : public ITfTextInputProcessorEx,
                         ITfContext* context,
                         DWORD session,
                         const std::shared_ptr<weasel::PendingEditState>& state);
-  HRESULT _DoTrackedKeyEdit(
-      TfEditCookie ec,
-      ITfContext* context,
-      const std::shared_ptr<weasel::KeyEditQueue>& queue,
-      weasel::KeyEditQueue::Id id);
+  HRESULT _DoTrackedKeyEdit(TfEditCookie ec,
+                            ITfContext* context,
+                            const std::shared_ptr<weasel::KeyEditQueue>& queue,
+                            weasel::KeyEditQueue::Id id);
   static LRESULT CALLBACK _AsyncWindowProc(HWND window,
                                            UINT message,
                                            WPARAM wparam,
@@ -170,7 +169,8 @@ class WeaselTSF : public ITfTextInputProcessorEx,
 
   /* Display Attribute */
   void _ClearCompositionDisplayAttributes(TfEditCookie ec,
-                                          _In_ ITfContext* pContext);
+                                          _In_ ITfContext* pContext,
+                                          _In_ ITfRange* range);
   BOOL _SetCompositionDisplayAttributes(TfEditCookie ec,
                                         _In_ ITfContext* pContext,
                                         ITfRange* pRangeComposition);
@@ -183,6 +183,8 @@ class WeaselTSF : public ITfTextInputProcessorEx,
                         bool* const scroll_next);
 
  private:
+  friend class CGetTextExtentEditSession;
+  friend class CStartCompositionEditSession;
   /* ui callback functions private */
   void _SelectCandidateOnCurrentPage(const size_t index);
   void _HandleMouseHoverEvent(const size_t index);
@@ -199,7 +201,11 @@ class WeaselTSF : public ITfTextInputProcessorEx,
 
   BOOL _InitKeyEventSink();
   void _UninitKeyEventSink();
-  bool _ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten);
+  bool _ProcessKeyEvent(ITfContext* context,
+                        WPARAM wParam,
+                        LPARAM lParam,
+                        BOOL* pfEaten);
+  bool _PrepareKeyContext(ITfContext* context, const weasel::KeyEvent& event);
   void _ResetPendingEdits(bool preserve_key_test = false);
   void _ClearComposition();
   void _ApplyKeyResponse(TfEditCookie ec, std::wstring& response);
@@ -232,15 +238,24 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   }
 
   com_ptr<ITfThreadMgr> _pThreadMgr;
+  bool _activating = false;
+  bool _deactivating = false;
   TfClientId _tfClientId;
   DWORD _dwThreadMgrEventSinkCookie;
 
   com_ptr<ITfContext> _pTextEditSinkContext;
   DWORD _dwTextEditSinkCookie, _dwTextLayoutSinkCookie;
+  unsigned _sinkRevision = 0;
   BYTE _lpbKeyState[256];
   BOOL _fTestKeyDownPending, _fTestKeyUpPending;
 
   com_ptr<ITfContext> _pEditSessionContext;
+  // An inactive context may lose its document manager before the next key.
+  com_ptr<ITfDocumentMgr> _detachedEditDocument;
+  bool _retiringDocument = false;
+  // The next external caret move can invalidate the last commit even
+  // when there is no TSF composition. No application text is retained.
+  bool _hasCommittedContext = false;
   std::wstring _editSessionText;
 
   com_ptr<CCompartmentEventSink> _pKeyboardCompartmentSink;

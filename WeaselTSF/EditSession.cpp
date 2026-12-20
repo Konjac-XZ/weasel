@@ -94,6 +94,7 @@ void WeaselTSF::_DestroyAsyncWindow() {
 }
 
 void WeaselTSF::_ResetPendingEdits(bool preserve_key_test) {
+  _hasCommittedContext = false;
   if (_asyncWindow && _pendingAsyncEdits->retry)
     KillTimer(_asyncWindow, _asyncGeneration);
   if (++_asyncGeneration == kReconnectTimer)
@@ -114,7 +115,8 @@ void WeaselTSF::_ClearComposition() {
 }
 
 void WeaselTSF::_UpdateComposition(com_ptr<ITfContext> context) {
-  if (!context)
+  if (!context || !_pThreadMgr || _retiringDocument || _deactivating ||
+      (_IsComposing() && context != _pEditSessionContext))
     return;
   // Snapshot before RequestEditSession can reenter TSF or another key can
   // reuse this thread's pipe buffer. A header-only IPC response has no edit.
@@ -127,6 +129,7 @@ void WeaselTSF::_UpdateComposition(com_ptr<ITfContext> context) {
       }))
     return;
   _pEditSessionContext = context;
+  _detachedEditDocument.Release();
   com_ptr<TrackedKeyEditSession> edit;
   edit.Attach(new TrackedKeyEditSession(this, context, _pendingKeyEdits, id));
   HRESULT result = E_FAIL;
@@ -142,7 +145,7 @@ HRESULT WeaselTSF::_DoTrackedKeyEdit(
     const std::shared_ptr<weasel::KeyEditQueue>& queue,
     weasel::KeyEditQueue::Id id) {
   if (queue != _pendingKeyEdits || context != _pEditSessionContext ||
-      !_pThreadMgr) {
+      !_pThreadMgr || _deactivating) {
     queue->Cancel(id);
     return S_OK;
   }
@@ -221,7 +224,8 @@ void WeaselTSF::_RetryAsyncRefresh(
 
 void WeaselTSF::_RefreshAsyncUI(DWORD session) {
   const auto action = weasel::PlanAsyncRefresh(
-      _hasFocus && _pTextEditSinkContext && m_client.IsSession(session) &&
+      !_deactivating && _hasFocus && _pTextEditSinkContext &&
+          m_client.IsSession(session) &&
           (!_pEditSessionContext ||
            _pEditSessionContext == _pTextEditSinkContext) &&
           !_pendingAsyncEdits->count,
@@ -250,8 +254,8 @@ HRESULT WeaselTSF::_ApplyAsyncUI(
     DWORD session,
     const std::shared_ptr<weasel::PendingEditState>& state) {
   const auto current = [&] {
-    return state == _pendingAsyncEdits && _hasFocus && _pThreadMgr &&
-           edit_context == _pTextEditSinkContext &&
+    return !_deactivating && state == _pendingAsyncEdits && _hasFocus &&
+           _pThreadMgr && edit_context == _pTextEditSinkContext &&
            (!_pEditSessionContext || edit_context == _pEditSessionContext) &&
            m_client.IsSession(session);
   };
@@ -334,7 +338,7 @@ void WeaselTSF::_ApplyKeyResponse(TfEditCookie ec, std::wstring& response) {
   const auto edit_context = _pEditSessionContext;
   const auto current = [&] {
     return queue == _pendingKeyEdits && edit_context == _pEditSessionContext &&
-           _pThreadMgr;
+           _pThreadMgr && !_deactivating;
   };
   std::wstring commit;
   weasel::Config config;
@@ -375,6 +379,7 @@ void WeaselTSF::_ApplyKeyResponse(TfEditCookie ec, std::wstring& response) {
     if (!current())
       return;
     compositionEnded = true;
+    _hasCommittedContext = true;
     _committed = TRUE;
   } else {
     _committed = FALSE;

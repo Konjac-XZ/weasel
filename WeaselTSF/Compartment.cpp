@@ -1,8 +1,10 @@
 #include "stdafx.h"
 #include "WeaselTSF.h"
 #include "Compartment.h"
+#include "CompartmentValues.h"
 #include <resource.h>
 #include <functional>
+#include <utility>
 #include "ResponseParser.h"
 #include "CandidateList.h"
 #include "LanguageBar.h"
@@ -44,207 +46,151 @@ STDMETHODIMP_(ULONG) CCompartmentEventSink::Release() {
 }
 
 STDMETHODIMP CCompartmentEventSink::OnChange(_In_ REFGUID guidCompartment) {
-  return _callback(guidCompartment);
+  if (!_callback || _handling)
+    return S_OK;
+  // Unadvise can run synchronously during a notification.
+  const com_ptr<CCompartmentEventSink> self(this);
+  const weasel::tsf::NotificationGuard guard(_handling);
+  const auto callback = _callback;
+  return callback(guidCompartment);
 }
 
 HRESULT CCompartmentEventSink::_Advise(_In_ com_ptr<IUnknown> punk,
                                        _In_ REFGUID guidCompartment) {
-  HRESULT hr = S_OK;
-  ITfCompartmentMgr* pCompartmentMgr = nullptr;
-  ITfSource* pSource = nullptr;
-
-  hr = punk->QueryInterface(IID_ITfCompartmentMgr, (void**)&pCompartmentMgr);
-  if (FAILED(hr)) {
+  const com_ptr<CCompartmentEventSink> self(this);
+  com_ptr<ITfCompartmentMgr> manager;
+  auto hr = weasel::tsf::GetManager(punk, manager);
+  if (FAILED(hr))
     return hr;
+  com_ptr<ITfCompartment> compartment;
+  hr = weasel::tsf::GetCompartment(manager, guidCompartment, compartment);
+  if (FAILED(hr))
+    return hr;
+  com_ptr<ITfSource> source;
+  hr = compartment->QueryInterface(&source);
+  if (FAILED(hr) || !source)
+    return FAILED(hr) ? hr : E_NOINTERFACE;
+  DWORD cookie = TF_INVALID_COOKIE;
+  hr = source->AdviseSink(IID_ITfCompartmentEventSink, this, &cookie);
+  if (FAILED(hr) || cookie == TF_INVALID_COOKIE)
+    return FAILED(hr) ? hr : E_UNEXPECTED;
+  if (!_callback) {
+    source->UnadviseSink(cookie);
+    return E_UNEXPECTED;
   }
-
-  hr = pCompartmentMgr->GetCompartment(guidCompartment, &_compartment);
-  if (SUCCEEDED(hr)) {
-    hr = _compartment->QueryInterface(IID_ITfSource, (void**)&pSource);
-    if (SUCCEEDED(hr)) {
-      hr = pSource->AdviseSink(IID_ITfCompartmentEventSink, this, &_cookie);
-      pSource->Release();
-    }
-  }
-
-  pCompartmentMgr->Release();
-
-  return hr;
+  _compartment = compartment;
+  _cookie = cookie;
+  return S_OK;
 }
+
 HRESULT CCompartmentEventSink::_Unadvise() {
-  HRESULT hr = S_OK;
-  ITfSource* pSource = nullptr;
-
-  hr = _compartment->QueryInterface(IID_ITfSource, (void**)&pSource);
-  if (SUCCEEDED(hr)) {
-    hr = pSource->UnadviseSink(_cookie);
-    pSource->Release();
-  }
-
-  _compartment = nullptr;
-  _cookie = 0;
-
-  return hr;
+  _callback = {};
+  if (!_compartment || _cookie == TF_INVALID_COOKIE)
+    return S_OK;
+  com_ptr<ITfCompartment> compartment;
+  compartment.Attach(_compartment.Detach());
+  const DWORD cookie = std::exchange(_cookie, TF_INVALID_COOKIE);
+  com_ptr<ITfSource> source;
+  const auto hr = compartment->QueryInterface(&source);
+  if (FAILED(hr) || !source)
+    return FAILED(hr) ? hr : E_NOINTERFACE;
+  return source->UnadviseSink(cookie);
 }
 
 BOOL WeaselTSF::_IsKeyboardDisabled() {
-  ITfCompartmentMgr* pCompMgr = NULL;
-  ITfDocumentMgr* pDocMgrFocus = NULL;
-  ITfContext* pContext = NULL;
-  BOOL fDisabled = FALSE;
-
-  if ((_pThreadMgr->GetFocus(&pDocMgrFocus) != S_OK) ||
-      (pDocMgrFocus == NULL)) {
-    fDisabled = TRUE;
-    goto Exit;
-  }
-
-  if ((pDocMgrFocus->GetTop(&pContext) != S_OK) || (pContext == NULL)) {
-    fDisabled = TRUE;
-    goto Exit;
-  }
-
-  if (pContext->QueryInterface(IID_ITfCompartmentMgr, (void**)&pCompMgr) ==
-      S_OK) {
-    ITfCompartment* pCompartmentDisabled;
-    ITfCompartment* pCompartmentEmptyContext;
-
-    /* Check GUID_COMPARTMENT_KEYBOARD_DISABLED */
-    if (pCompMgr->GetCompartment(GUID_COMPARTMENT_KEYBOARD_DISABLED,
-                                 &pCompartmentDisabled) == S_OK) {
-      VARIANT var;
-      if (pCompartmentDisabled->GetValue(&var) == S_OK) {
-        if (var.vt == VT_I4)  // Even VT_EMPTY, GetValue() can succeed
-          fDisabled = (BOOL)var.lVal;
-      }
-      pCompartmentDisabled->Release();
-    }
-
-    /* Check GUID_COMPARTMENT_EMPTYCONTEXT */
-    if (pCompMgr->GetCompartment(GUID_COMPARTMENT_EMPTYCONTEXT,
-                                 &pCompartmentEmptyContext) == S_OK) {
-      VARIANT var;
-      if (pCompartmentEmptyContext->GetValue(&var) == S_OK) {
-        if (var.vt == VT_I4)  // Even VT_EMPTY, GetValue() can succeed
-          fDisabled = (BOOL)var.lVal;
-      }
-      pCompartmentEmptyContext->Release();
-    }
-    pCompMgr->Release();
-  }
-
-Exit:
-  if (pContext)
-    pContext->Release();
-  if (pDocMgrFocus)
-    pDocMgrFocus->Release();
-  return fDisabled;
+  const auto thread = _pThreadMgr;
+  com_ptr<ITfDocumentMgr> document;
+  com_ptr<ITfContext> context;
+  if (!thread || _deactivating || thread->GetFocus(&document) != S_OK ||
+      !document || document->GetTop(&context) != S_OK || !context)
+    return TRUE;
+  // Some hosts have no context compartments. An explicit disable flag
+  // always wins, even if EMPTYCONTEXT is present and false.
+  com_ptr<ITfCompartmentMgr> manager;
+  return weasel::tsf::GetManager(context, manager) == S_OK &&
+         weasel::tsf::KeyboardDisabled(manager);
 }
 
 BOOL WeaselTSF::_IsKeyboardOpen() {
-  com_ptr<ITfCompartmentMgr> pCompMgr;
-  BOOL fOpen = FALSE;
-
-  if (_pThreadMgr->QueryInterface(&pCompMgr) == S_OK) {
-    com_ptr<ITfCompartment> pCompartment;
-    if (pCompMgr->GetCompartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
-                                 &pCompartment) == S_OK) {
-      VARIANT var;
-      if (pCompartment->GetValue(&var) == S_OK) {
-        if (var.vt == VT_I4)  // Even VT_EMPTY, GetValue() can succeed
-          fOpen = (BOOL)var.lVal;
-      }
-    }
-  }
-  return fOpen;
+  DWORD value = 0;
+  return _GetCompartmentDWORD(value, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) ==
+             S_OK &&
+         value != 0;
 }
 
 HRESULT WeaselTSF::_SetKeyboardOpen(BOOL fOpen) {
-  HRESULT hr = E_FAIL;
-  com_ptr<ITfCompartmentMgr> pCompMgr;
-
-  if (_pThreadMgr->QueryInterface(&pCompMgr) == S_OK) {
-    ITfCompartment* pCompartment;
-    if (pCompMgr->GetCompartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
-                                 &pCompartment) == S_OK) {
-      VARIANT var;
-      var.vt = VT_I4;
-      var.lVal = fOpen;
-      hr = pCompartment->SetValue(_tfClientId, &var);
-    }
-  }
-
-  return hr;
+  return _SetCompartmentDWORD(fOpen ? 1 : 0,
+                              GUID_COMPARTMENT_KEYBOARD_OPENCLOSE);
 }
 
 HRESULT WeaselTSF::_GetCompartmentDWORD(DWORD& value, const GUID guid) {
-  HRESULT hr = E_FAIL;
-  com_ptr<ITfCompartmentMgr> pComMgr;
-  if (_pThreadMgr->QueryInterface(&pComMgr) == S_OK) {
-    ITfCompartment* pCompartment;
-    if (pComMgr->GetCompartment(guid, &pCompartment) == S_OK) {
-      VARIANT var;
-      if (pCompartment->GetValue(&var) == S_OK) {
-        if (var.vt == VT_I4)
-          value = var.lVal;
-        else
-          hr = S_FALSE;
-      }
-    }
-    pCompartment->Release();
-  }
-  return hr;
+  value = 0;
+  const auto thread = _pThreadMgr;
+  com_ptr<ITfCompartmentMgr> manager;
+  const auto hr = weasel::tsf::GetManager(thread, manager);
+  if (FAILED(hr))
+    return hr;
+  return weasel::tsf::Read(manager, guid, value);
 }
 
 HRESULT WeaselTSF::_SetCompartmentDWORD(const DWORD& value, const GUID guid) {
-  HRESULT hr = S_OK;
-  com_ptr<ITfCompartmentMgr> pComMgr;
-  if (_pThreadMgr->QueryInterface(&pComMgr) == S_OK) {
-    ITfCompartment* pCompartment;
-    if (pComMgr->GetCompartment(guid, &pCompartment) == S_OK) {
-      VARIANT var;
-      var.vt = VT_I4;
-      var.lVal = value;
-      hr = pCompartment->SetValue(_tfClientId, &var);
-    }
-    pCompartment->Release();
-  }
-  return hr;
+  const auto thread = _pThreadMgr;
+  com_ptr<ITfCompartmentMgr> manager;
+  const auto hr = weasel::tsf::GetManager(thread, manager);
+  if (FAILED(hr))
+    return hr;
+  if (thread != _pThreadMgr)
+    return E_UNEXPECTED;
+  return weasel::tsf::Write(manager, _tfClientId, guid, value);
 }
 
 BOOL WeaselTSF::_InitCompartment() {
   using namespace std::placeholders;
 
   auto callback = std::bind(&WeaselTSF::_HandleCompartment, this, _1);
-  _pKeyboardCompartmentSink = new CCompartmentEventSink(callback);
+  _pKeyboardCompartmentSink.Attach(new CCompartmentEventSink(callback));
   if (!_pKeyboardCompartmentSink)
     return FALSE;
-  DWORD hr = _pKeyboardCompartmentSink->_Advise(
-      (IUnknown*)_pThreadMgr, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE);
+  const auto thread = _pThreadMgr;
+  if (!thread)
+    return FALSE;
+  // The open/close compartment is optional in some hosts.
+  _pKeyboardCompartmentSink->_Advise((IUnknown*)_pThreadMgr,
+                                     GUID_COMPARTMENT_KEYBOARD_OPENCLOSE);
+  if (thread != _pThreadMgr)
+    return FALSE;
 
-  _pConvertionCompartmentSink = new CCompartmentEventSink(callback);
+  _pConvertionCompartmentSink.Attach(new CCompartmentEventSink(callback));
   if (!_pConvertionCompartmentSink)
     return FALSE;
-  hr = _pConvertionCompartmentSink->_Advise(
+  const auto hr = _pConvertionCompartmentSink->_Advise(
       (IUnknown*)_pThreadMgr, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION);
-  return SUCCEEDED(hr);
+  return SUCCEEDED(hr) && thread == _pThreadMgr;
 }
 
 void WeaselTSF::_UninitCompartment() {
   if (_pKeyboardCompartmentSink) {
-    _pKeyboardCompartmentSink->_Unadvise();
-    _pKeyboardCompartmentSink = NULL;
+    com_ptr<CCompartmentEventSink> sink;
+    sink.Attach(_pKeyboardCompartmentSink.Detach());
+    sink->_Unadvise();
   }
   if (_pConvertionCompartmentSink) {
-    _pConvertionCompartmentSink->_Unadvise();
-    _pConvertionCompartmentSink = NULL;
+    com_ptr<CCompartmentEventSink> sink;
+    sink.Attach(_pConvertionCompartmentSink.Detach());
+    sink->_Unadvise();
   }
 }
 
 HRESULT WeaselTSF::_HandleCompartment(REFGUID guidCompartment) {
+  const com_ptr<WeaselTSF> self(this);
+  const auto thread = _pThreadMgr;
+  if (!thread || _deactivating)
+    return S_OK;
   if (IsEqualGUID(guidCompartment, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)) {
     if (_isToOpenClose) {
       BOOL isOpen = _IsKeyboardOpen();
+      if (thread != _pThreadMgr)
+        return S_OK;
       // clear composition when close keyboard
       if (!isOpen && _pEditSessionContext) {
         _ClearComposition();
@@ -255,6 +201,8 @@ HRESULT WeaselTSF::_HandleCompartment(REFGUID guidCompartment) {
     } else {
       _status.ascii_mode = !_status.ascii_mode;
       _SetKeyboardOpen(true);
+      if (thread != _pThreadMgr)
+        return S_OK;
       if (_pLangBarButton && _pLangBarButton->IsLangBarDisabled())
         _EnableLanguageBar(true);
       _HandleLangBarMenuSelect(_status.ascii_mode
@@ -268,10 +216,11 @@ HRESULT WeaselTSF::_HandleCompartment(REFGUID guidCompartment) {
                          GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION)) {
     // Updating the language bar can synchronously report our own conversion
     // mode write. The pipe may already contain a later key's reply.
-    if (_pendingKeyEdits->Pending() || _pendingAsyncEdits->refreshing)
+    if ((_pLangBarButton && _pLangBarButton->syncing) ||
+        _pendingKeyEdits->Pending() || _pendingAsyncEdits->refreshing)
       return S_OK;
     BOOL isOpen = _IsKeyboardOpen();
-    if (isOpen) {
+    if (isOpen && thread == _pThreadMgr) {
       weasel::ResponseParser parser(NULL, NULL, &_status, NULL,
                                     &_cand->style());
       bool ok = m_client.GetResponseData(std::ref(parser));

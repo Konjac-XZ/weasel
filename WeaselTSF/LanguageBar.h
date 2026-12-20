@@ -33,7 +33,11 @@ class CLangBarItemButton : public ITfLangBarItemButton, public ITfSource {
   BOOL IsLangBarDisabled() { return (_status & TF_LBI_STATUS_DISABLED); }
 
   void UpdateWeaselStatus(weasel::Status stat);
+  void UpdateIcons(const weasel::UIStyle& style);
+  void Disconnect() { _pTextService.Release(); }
   void SetLangbarStatus(DWORD dwStatus, BOOL fSet);
+  // Suppress synchronous callbacks caused by our own conversion mode writes.
+  bool syncing = false;
 
  private:
   GUID _guid;
@@ -42,7 +46,6 @@ class CLangBarItemButton : public ITfLangBarItemButton, public ITfSource {
   LONG _cRef; /* COM Reference count */
   DWORD _status;
   bool ascii_mode;
-  weasel::UIStyle& _style;
   std::wstring _current_schema_zhung_icon;
   std::wstring _current_schema_ascii_icon;
 };

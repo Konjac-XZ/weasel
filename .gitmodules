@@ -1,6 +1,7 @@
 [submodule "librime"]
 	path = librime
-	url = https://github.com/rime/librime.git
+	url = https://github.com/Konjac-XZ/weasel.git
+	branch = codex/moran-v3-core
 [submodule "plum"]
 	path = plum
 	url = https://github.com/rime/plum.git

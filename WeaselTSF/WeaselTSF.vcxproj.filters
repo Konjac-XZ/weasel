@@ -101,6 +101,9 @@
     <ClInclude Include="Compartment.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="CompartmentValues.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="LanguageBar.h">
       <Filter>Header Files</Filter>
     </ClInclude>

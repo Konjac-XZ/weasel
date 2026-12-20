@@ -1,11 +1,11 @@
 # Asynchronous candidate updates
 
-Weasel uses librime **1.17.0**, commit
-`33e78140250125871856cdc5b42ddc6a5fcd3cd4`. This is the newest stable upstream
-release verified for this change. The source submodule, `get-rime.ps1 -use dev`
-and CI's prebuilt packages use that release. Later master commits were reviewed;
-they do not provide a general engine-thread completion API. No private librime
-patch or model runtime is required.
+The asynchronous host interface works with librime **1.17.0**, commit
+`33e78140250125871856cdc5b42ddc6a5fcd3cd4`, used by
+`get-rime.ps1 -use dev` and CI's prebuilt packages. The source submodule
+and the Moran dual-model build use `f0157c12f073d83dda41ffa322fd49491942575a`,
+which also fixes duplicate dictionary deletions with multiple observers.
+The completion API is implemented in Weasel and has no model dependency.
 
 ## ReservedProperty compatibility
 
@@ -79,7 +79,11 @@ timer on the TSF notification window handles delayed server reconnection. The
 client checks that the edit context remains current across reentrant host
 callbacks, even if focus returns to the same context pointer or the server
 reuses a numeric session ID. The notification window and its window class are
-destroyed/unregistered on deactivation, allowing safe DLL unload/reload.
+destroyed and unregistered on deactivation. Candidate callbacks hold a
+reference to the service only while it is active. Releasing the last service
+object leaves one module reference per process. This keeps the exception
+filter and candidate window procedure valid for the host application's
+lifetime. Relaunch the application to load an updated TSF DLL.
 The client permits only this fixed, pointer-free notification through its
 window's UIPI filter, allowing an ordinary server to notify an elevated host.
 Both filter setup and notification-send failures are logged.
@@ -160,18 +164,49 @@ worker. Return `True` to request a candidate refresh. Returning `False` skips
 the refresh. No fake keypress, polling inference timer or private menu mutation
 is needed.
 
-The ticket is invalidated before a new key-down, candidate selection,
-highlight/page change, commit, clear, focus loss, or a frontend option change,
-and by schema notifications. Frontend option writes enter the affected
-session's engine scope and advance its ticket **before** calling librime:
-`OnOptionUpdate` re-runs translation before emitting the option notification,
-so invalidating at that notification would cancel the newly created job.
-Core-internal option changes have no general frontend pre-mutation hook;
-plugins must compare their captured option dependencies before applying a result.
-An unchanged key-up preserves the ticket. If a release re-runs a plugin (as
-with `chord_composer`), the first capture advances the generation before
-returning its new ticket; a release that changes input/caret without capturing
-advances afterward. Session removal and maintenance cancel tickets.
+Unchanged key presses and releases preserve the ticket, including modifier
+keys. If a key re-runs a plugin (as with `chord_composer` on release), the first
+capture advances the generation before returning its new ticket. Otherwise
+Weasel invalidates old work when input, caret, selection, menu position,
+options or committed text change. Key dispatch and completion application
+are serialized, so no expired result can apply during the key response.
+
+Frontend selection, highlighting and paging follow the same rule as keys.
+Highlighting the current item and trying to go back from the first page
+preserve the outstanding ticket. Commit, clear and option commands invalidate
+old work before calling librime. An option change may re-run translation before
+emitting its notification. Plugins must also compare their own option
+dependencies before applying results. Schema changes, focus loss, session
+removal and maintenance invalidate tickets. Closing a session does not
+immediately release its client ID for reuse.
+
+The transient Context property `_weasel_input_boundary` signals `focus` on
+focus loss, implicit session switches, TSF document changes, confirmed
+selection moves outside an active composition and an external selection
+change after a commit. It signals
+`edit` for unhandled navigation, editing commands and printable passthrough
+including numeric keypad input. Ordinary spaces can continue a text run.
+Listen for each property update, even when the value repeats, to cancel
+obsolete work and reset plugin-local context. Weasel leaves librime's commit
+history intact. A new filter instance must also establish its own history
+boundary because applying a schema can reuse the existing Context. With
+the scheme menu open, Weasel invalidates the ticket
+immediately and delivers the focus boundary when the input scheme returns.
+
+The TSF client reports a document change within the same thread using
+`WEASEL_IPC_FOCUS_OUT` with `wParam = kDocumentChanged`. This resets the
+ticket and plugin context while preserving keyboard focus and the existing
+composition. Repeated focus on the same document sends no extra request.
+When idle after a commit, the sink uses
+[`InWriteSession`](https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itfcontext-inwritesession)
+in [`OnEndEdit`](https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itftexteditsink-onendedit)
+to ignore the IME's own selection changes. An external selection change
+invalidates the committed context once, without reading document text.
+Late layout messages cannot claim focus. Applications retaining a previous
+TSF DLL need to reopen to report this additional boundary. An edit that
+produces no observable key, focus, document or selection change remains outside this
+mechanism.
+
 Generations never reset, so a reused librime session address cannot revive an
 old ticket. An older result already in the completion queue is checked again
 at dispatch and disposed without application. Capturing a ticket is only
@@ -247,10 +282,11 @@ For Win32 use `-A Win32 -DWEASEL_PLATFORM=Win32` and a different build directory
 The test uses production `RimeWithWeaselHandler`, librime, a minimal Translator,
 real background posting, Windows message dispatch and the production response
 parser. It re-runs translation and checks the first candidate changes from
-`fallback:a` to `async:a` without another key. It also checks key-up, rapid
-input, chord-release retranslation, frontend option retranslation, cross-session
-global option synchronization, accepted-then-stale results, focus loss, session
-destruction, late posts,
+`fallback:a` to `async:a` without another key. It also checks modifier keys,
+key-up, rapid input, chord-release retranslation, document and in-menu edits,
+frontend option retranslation, cross-session global option synchronization,
+accepted-then-stale results, focus loss with the scheme menu open, late layout
+messages from live and closed clients, session destruction, late posts,
 maintenance/reinitialization, coalescing, feedback suppression and disposal.
 The queue tests cover saturation, concurrent workers during draining and
 shutdown, failed wakeups, and exactly-once disposal. A private message-mode
@@ -259,12 +295,22 @@ key replies, including bodyless and truncated messages.
 All Rime configuration/dictionaries/logs are placed in the test build directory;
 no installed input method or personal Rime data is used.
 
-The second test, `tsf-edits`, links the real TSF edit-session and key-event
-handlers to a fake COM host and an in-memory IPC peer. It drives the real
-message-only window, delayed and synchronous grants, cancellation, repeated
-key tests, focus reentry and bounded retries. The headless tests do not verify
-an installed application's own COM scheduling, UIPI restrictions, UI-less
-candidate integration or on-screen positioning.
+The second test, `tsf-edits`, links the real TSF edit-session, document,
+text and key-event handlers to a fake COM host and an in-memory IPC peer.
+It drives the message-only window, delayed and synchronous grants,
+cancellation, repeated key tests, focus reentry, same-thread document changes,
+partial notification subscriptions, caret exits from active compositions
+and bounded retries. `tsf-candidate-list` exercises string ownership and
+synchronous reentry while the host starts, updates or ends an integrated UI.
+`tsf-compartment` checks disabled and empty contexts and COM value handling.
+
+Build the matching `WeaselTSF` project and configure CMake with
+`-DWEASEL_TEST_TSF_MODULE=ON` to include `tsf-lifetime`. The test loads the
+local DLL directly without registration. It creates and releases 256 TSF
+instances, including 128 partial activations and 64 reentrant stops, and
+checks that only the process-level module reference survives. These headless
+tests do not verify an installed application's own COM scheduling, UIPI
+restrictions, UI-less candidate integration or on-screen positioning.
 
 To compare queue overhead across builds, run the optional benchmark on the
 same machine and architecture.

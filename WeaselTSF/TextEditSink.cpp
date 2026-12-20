@@ -1,58 +1,75 @@
 #include "stdafx.h"
 #include "WeaselTSF.h"
 
-static BOOL IsRangeCovered(TfEditCookie ec,
-                           ITfRange* pRangeTest,
-                           ITfRange* pRangeCover) {
-  LONG lResult;
-
-  if (pRangeCover->CompareStart(ec, pRangeTest, TF_ANCHOR_START, &lResult) !=
-          S_OK ||
-      lResult > 0)
-    return FALSE;
-  if (pRangeCover->CompareEnd(ec, pRangeTest, TF_ANCHOR_END, &lResult) !=
-          S_OK ||
-      lResult < 0)
-    return FALSE;
-  return TRUE;
-}
-
 STDMETHODIMP WeaselTSF::OnEndEdit(ITfContext* pContext,
                                   TfEditCookie ecReadOnly,
                                   ITfEditRecord* pEditRecord) {
-  BOOL fSelectionChanged;
-  IEnumTfRanges* pEnumTextChanges;
-  ITfRange* pRange;
+  if (!pContext || !pEditRecord || _retiringDocument ||
+      pContext != _pTextEditSinkContext || pContext != _pEditSessionContext)
+    return S_OK;
+  if (!_pComposition && (!_hasCommittedContext || !_hasFocus ||
+                         _status.composing || _pendingKeyEdits->Pending()))
+    return S_OK;
 
-  /* did the selection change? */
-  if (pEditRecord->GetSelectionStatus(&fSelectionChanged) == S_OK &&
-      fSelectionChanged) {
-    if (_IsComposing()) {
-      /* if the caret moves out of composition range, stop the composition */
-      TF_SELECTION tfSelection;
-      ULONG cFetched;
+  // A host query can switch focus, replace the composition, or process a
+  // new key in the same context before returning the old selection.
+  com_ptr<WeaselTSF> keepAlive(this);
+  const auto queue = _pendingKeyEdits;
+  const auto revision = queue->revision();
+  const auto sink = _sinkRevision;
+  const auto composition = _pComposition;
+  const auto current = [&] {
+    return _pThreadMgr && !_deactivating && sink == _sinkRevision &&
+           queue == _pendingKeyEdits && revision == queue->revision() &&
+           composition == _pComposition && pContext == _pTextEditSinkContext &&
+           pContext == _pEditSessionContext;
+  };
+  BOOL changed = FALSE;
+  if (pEditRecord->GetSelectionStatus(&changed) != S_OK || !changed ||
+      !current())
+    return S_OK;
 
-      if (pContext->GetSelection(ecReadOnly, TF_DEFAULT_SELECTION, 1,
-                                 &tfSelection, &cFetched) == S_OK &&
-          cFetched == 1) {
-        ITfRange* pRangeComposition;
-        if (_pComposition->GetRange(&pRangeComposition) == S_OK) {
-          if (!IsRangeCovered(ecReadOnly, tfSelection.range, pRangeComposition))
-            _EndComposition(pContext, true);
-          pRangeComposition->Release();
-        }
-      }
+  if (!composition) {
+    // OnEndEdit also runs after our own SetSelection on commit. Only
+    // invalidate on a confirmed external change, once per committed run.
+    // This path never requests the selection or reads any document text.
+    BOOL ours = TRUE;
+    if (pContext->InWriteSession(_tfClientId, &ours) == S_OK && !ours &&
+        current() && _hasFocus && _hasCommittedContext && !_status.composing &&
+        !queue->Pending()) {
+      _hasCommittedContext = false;
+      m_client.NotifyDocumentChange();
     }
+    return S_OK;
   }
 
-  /* text modification? */
-  if (pEditRecord->GetTextAndPropertyUpdates(TF_GTP_INCL_TEXT, NULL, 0,
-                                             &pEnumTextChanges) == S_OK) {
-    if (pEnumTextChanges->Next(1, &pRange, NULL) == S_OK) {
-      pRange->Release();
-    }
-    pEnumTextChanges->Release();
-  }
+  TF_SELECTION selection{};
+  ULONG count = 0;
+  const auto hr = pContext->GetSelection(ecReadOnly, TF_DEFAULT_SELECTION, 1,
+                                         &selection, &count);
+  com_ptr<ITfRange> selected, covered;
+  selected.Attach(selection.range);
+  if (hr != S_OK || count != 1 || !selected || !current() ||
+      composition->GetRange(&covered) != S_OK || !covered || !current())
+    return S_OK;
+
+  // A failed comparison is not evidence of a caret exit. Preserve both
+  // endpoints of the composition as valid insertion positions.
+  LONG start = 0, end = 0;
+  if (covered->CompareStart(ecReadOnly, selected, TF_ANCHOR_START, &start) !=
+          S_OK ||
+      !current() ||
+      covered->CompareEnd(ecReadOnly, selected, TF_ANCHOR_END, &end) != S_OK ||
+      !current() || (start <= 0 && end >= 0))
+    return S_OK;
+
+  // End the spelling and invalidate its queued edits and model context.
+  // _AbortComposition requests a separate write cookie to clear the range.
+  _retiringDocument = true;
+  m_client.NotifyDocumentChange();
+  if (current())
+    _AbortComposition(true);
+  _retiringDocument = false;
   return S_OK;
 }
 
@@ -62,7 +79,8 @@ STDMETHODIMP WeaselTSF::OnLayoutChange(ITfContext* pContext,
   if (!_IsComposing())
     return S_OK;
 
-  if (pContext != _pTextEditSinkContext)
+  if (!pContext || pContext != _pTextEditSinkContext ||
+      pContext != _pEditSessionContext)
     return S_OK;
 
   if (lcode == TF_LC_CHANGE)
@@ -71,56 +89,64 @@ STDMETHODIMP WeaselTSF::OnLayoutChange(ITfContext* pContext,
 }
 
 BOOL WeaselTSF::_InitTextEditSink(com_ptr<ITfDocumentMgr> pDocMgr) {
-  const auto previous_context = _pTextEditSinkContext;
-  com_ptr<ITfSource> pSource;
-  BOOL fRet;
-
-  /* clear out any previous sink first */
-  if (_dwTextEditSinkCookie != TF_INVALID_COOKIE) {
-    _pTextEditSinkContext->QueryInterface(&pSource);
-    if (pSource != nullptr) {
-      pSource->UnadviseSink(_dwTextEditSinkCookie);
-      pSource->UnadviseSink(_dwTextLayoutSinkCookie);
-    }
-    _pTextEditSinkContext = nullptr;
-    _dwTextEditSinkCookie = TF_INVALID_COOKIE;
+  const auto revision = ++_sinkRevision;
+  // UnadviseSink, GetTop and AdviseSink can all reenter OnSetFocus or
+  // Deactivate. A nested call must see no old cookies and own any new ones.
+  com_ptr<ITfContext> previous;
+  previous.Attach(_pTextEditSinkContext.Detach());
+  const auto old_edit = std::exchange(_dwTextEditSinkCookie, TF_INVALID_COOKIE);
+  const auto old_layout =
+      std::exchange(_dwTextLayoutSinkCookie, TF_INVALID_COOKIE);
+  const auto unadvise = [](ITfSource* source, DWORD edit, DWORD layout) {
+    if (edit != TF_INVALID_COOKIE)
+      source->UnadviseSink(edit);
+    if (layout != TF_INVALID_COOKIE)
+      source->UnadviseSink(layout);
+  };
+  if (previous &&
+      (old_edit != TF_INVALID_COOKIE || old_layout != TF_INVALID_COOKIE)) {
+    com_ptr<ITfSource> source;
+    if (previous->QueryInterface(&source) == S_OK && source)
+      unadvise(source, old_edit, old_layout);
   }
-  if (pDocMgr == NULL) {
+  if (revision != _sinkRevision)
+    return FALSE;
+
+  com_ptr<ITfContext> next;
+  const auto hr = pDocMgr ? pDocMgr->GetTop(&next) : S_OK;
+  if (revision != _sinkRevision)
+    return FALSE;
+  if (hr != S_OK || !next) {
     _ResetPendingEdits();
-    return TRUE;
+    return hr == S_OK;
   }
+  if (previous != next)
+    _ResetPendingEdits();
 
-  if (pDocMgr->GetTop(&_pTextEditSinkContext) != S_OK) {
+  com_ptr<ITfSource> source;
+  DWORD edit = TF_INVALID_COOKIE, layout = TF_INVALID_COOKIE;
+  if (next->QueryInterface(&source) == S_OK && source &&
+      revision == _sinkRevision) {
+    if (source->AdviseSink(IID_ITfTextEditSink, (ITfTextEditSink*)this,
+                           &edit) != S_OK)
+      edit = TF_INVALID_COOKIE;
+    if (revision == _sinkRevision &&
+        source->AdviseSink(IID_ITfTextLayoutSink, (ITfTextLayoutSink*)this,
+                           &layout) != S_OK)
+      layout = TF_INVALID_COOKIE;
+    if (revision != _sinkRevision) {
+      unadvise(source, edit, layout);
+      return FALSE;
+    }
+  }
+  if (revision != _sinkRevision)
+    return FALSE;
+  if (edit == TF_INVALID_COOKIE && layout == TF_INVALID_COOKIE) {
     _ResetPendingEdits();
     return FALSE;
   }
-  if (previous_context != _pTextEditSinkContext)
-    _ResetPendingEdits();
-
-  if (_pTextEditSinkContext == NULL)
-    return TRUE;
-
-  fRet = FALSE;
-
-  pSource.Release();
-
-  if (_pTextEditSinkContext->QueryInterface(IID_ITfSource, (void**)&pSource) ==
-      S_OK) {
-    if (pSource->AdviseSink(IID_ITfTextEditSink, (ITfTextEditSink*)this,
-                            &_dwTextEditSinkCookie) == S_OK)
-      fRet = TRUE;
-    else
-      _dwTextEditSinkCookie = TF_INVALID_COOKIE;
-    if (pSource->AdviseSink(IID_ITfTextLayoutSink, (ITfTextLayoutSink*)this,
-                            &_dwTextLayoutSinkCookie) == S_OK) {
-      fRet = TRUE;
-    } else
-      _dwTextLayoutSinkCookie = TF_INVALID_COOKIE;
-  }
-  if (fRet == FALSE) {
-    _pTextEditSinkContext = nullptr;
-    _ResetPendingEdits();
-  }
-
-  return fRet;
+  _pTextEditSinkContext.Attach(next.Detach());
+  _dwTextEditSinkCookie = edit;
+  _dwTextLayoutSinkCookie = layout;
+  return TRUE;
 }

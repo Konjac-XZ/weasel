@@ -8,9 +8,73 @@ static weasel::KeyEvent prevKeyEvent;
 static BOOL prevfEaten = FALSE;
 static int keyCountToSimulate = 0;
 
+bool WeaselTSF::_PrepareKeyContext(ITfContext* context,
+                                   const weasel::KeyEvent& event) {
+  if (!context || !_pThreadMgr || _retiringDocument || _deactivating)
+    return false;
+  if ((!_pEditSessionContext || _pEditSessionContext == context) &&
+      (!_pTextEditSinkContext || _pTextEditSinkContext == context))
+    return true;
+  const auto owner = _pEditSessionContext;
+  const auto sink = _pTextEditSinkContext;
+
+  // Only a genuine change of document can retire a pending composition.
+  // A context pushed onto the same document (e.g. a temporary popup) must
+  // never receive an edit cookie for the underlying composition.
+  const auto queue = _pendingKeyEdits;
+  const auto thread = _pThreadMgr;
+  const auto focused = _hasFocus;
+  const auto current = [&] {
+    return !_deactivating && owner == _pEditSessionContext &&
+           sink == _pTextEditSinkContext && thread == _pThreadMgr &&
+           focused == _hasFocus;
+  };
+  com_ptr<ITfDocumentMgr> incoming;
+  if (context->GetDocumentMgr(&incoming) != S_OK || !incoming)
+    return false;
+  if (sink && sink != context) {
+    com_ptr<ITfDocumentMgr> active;
+    if (sink->GetDocumentMgr(&active) != S_OK || !active ||
+        !active.IsEqualObject(incoming))
+      return false;  // A late key for a document which no longer has focus.
+  }
+  if (!owner || owner == context)
+    return current() && queue == _pendingKeyEdits;
+
+  auto previous = _detachedEditDocument;
+  if (!previous && (owner->GetDocumentMgr(&previous) != S_OK || !previous))
+    return false;
+  com_ptr<IUnknown> previous_id, incoming_id;
+  if (previous->QueryInterface(&previous_id) != S_OK || !previous_id ||
+      incoming->QueryInterface(&incoming_id) != S_OK || !incoming_id)
+    return false;
+  if (!current() || queue != _pendingKeyEdits)
+    return false;
+  if (previous_id == incoming_id)
+    return !_IsComposing() && !_status.composing && !queue->Pending();
+  if ((event.mask & ibus::RELEASE_MASK) ||
+      (event.keycode >= ibus::Shift_L && event.keycode <= ibus::Hyper_R))
+    return false;
+
+  // End the old document before sending the new key to Rime, even if its
+  // original TSF edit was never granted. An old EndComposition may still
+  // run later under its own edit cookie. It cannot own the new composition.
+  _retiringDocument = true;
+  _AbortComposition(true);
+  _retiringDocument = false;
+  if (!current() || _IsComposing())
+    return false;
+  _pEditSessionContext.Release();
+  _detachedEditDocument.Release();
+  return true;
+}
+
 // Return whether this event sent a request. An uneaten key may still have a
 // reply, while a bypassed key must never replay the preceding commit.
-bool WeaselTSF::_ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
+bool WeaselTSF::_ProcessKeyEvent(ITfContext* context,
+                                 WPARAM wParam,
+                                 LPARAM lParam,
+                                 BOOL* pfEaten) {
   // The keyboard check calls the host's GetFocus/GetTop. Do not enqueue
   // this key in a different context if one of those calls moves focus.
   const auto queue = _pendingKeyEdits;
@@ -18,7 +82,8 @@ bool WeaselTSF::_ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
   const bool focused = _hasFocus;
   // when _IsKeyboardDisabled don't eat the key,
   // when keyboard closable and keyboard closed, don't eat the key
-  if ((_isToOpenClose && !_IsKeyboardOpen()) || _IsKeyboardDisabled()) {
+  if (!context || !_pThreadMgr || _retiringDocument || _deactivating ||
+      (_isToOpenClose && !_IsKeyboardOpen()) || _IsKeyboardDisabled()) {
     *pfEaten = FALSE;
     return false;
   }
@@ -44,6 +109,10 @@ bool WeaselTSF::_ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
         ke.keycode = ibus::Up;
     }
     const bool sent = !keyCountToSimulate;
+    if (sent && !_PrepareKeyContext(context, ke)) {
+      *pfEaten = FALSE;
+      return false;
+    }
     if (sent)
       *pfEaten = (BOOL)m_client.ProcessKeyEvent(ke);
 
@@ -74,6 +143,8 @@ bool WeaselTSF::_ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
 }
 
 STDMETHODIMP WeaselTSF::OnSetFocus(BOOL fForeground) {
+  if (!_pThreadMgr || _deactivating)
+    return S_OK;
   _hasFocus = !!fForeground;
   if (fForeground)
     m_client.FocusIn();
@@ -104,7 +175,7 @@ STDMETHODIMP WeaselTSF::OnTestKeyDown(ITfContext* pContext,
     *pfEaten = TRUE;
     return S_OK;
   }
-  const bool sent = _ProcessKeyEvent(wParam, lParam, pfEaten);
+  const bool sent = _ProcessKeyEvent(pContext, wParam, lParam, pfEaten);
   _fTestKeyDownPending = *pfEaten;
   if (sent)
     _UpdateComposition(pContext);
@@ -120,7 +191,7 @@ STDMETHODIMP WeaselTSF::OnKeyDown(ITfContext* pContext,
     _fTestKeyDownPending = FALSE;
     *pfEaten = TRUE;
   } else {
-    if (_ProcessKeyEvent(wParam, lParam, pfEaten))
+    if (_ProcessKeyEvent(pContext, wParam, lParam, pfEaten))
       _UpdateComposition(pContext);
   }
   return S_OK;
@@ -135,7 +206,7 @@ STDMETHODIMP WeaselTSF::OnTestKeyUp(ITfContext* pContext,
     *pfEaten = TRUE;
     return S_OK;
   }
-  const bool sent = _ProcessKeyEvent(wParam, lParam, pfEaten);
+  const bool sent = _ProcessKeyEvent(pContext, wParam, lParam, pfEaten);
   _fTestKeyUpPending = *pfEaten;
   if (sent)
     _UpdateComposition(pContext);
@@ -151,7 +222,7 @@ STDMETHODIMP WeaselTSF::OnKeyUp(ITfContext* pContext,
     _fTestKeyUpPending = FALSE;
     *pfEaten = TRUE;
   } else {
-    if (_ProcessKeyEvent(wParam, lParam, pfEaten))
+    if (_ProcessKeyEvent(pContext, wParam, lParam, pfEaten))
       _UpdateComposition(pContext);
   }
   return S_OK;

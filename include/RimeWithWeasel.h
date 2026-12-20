@@ -1,6 +1,7 @@
 #pragma once
 #include <WeaselIPC.h>
 #include <WeaselUI.h>
+#include <array>
 #include <map>
 #include <string>
 #include <mutex>
@@ -31,6 +32,10 @@ struct SessionStatus {
   bool __synced;
   RimeSessionId session_id;
   HWND notification_window = nullptr;
+  // Last published segment and menu coordinates. A key may move the
+  // selection without changing the input, caret, or translator results.
+  std::array<int, 5> response_position{};
+  bool pending_focus_boundary = false;
 };
 typedef std::map<DWORD, SessionStatus> SessionStatusMap;
 typedef DWORD WeaselSessionId;
@@ -88,6 +93,7 @@ class RimeWithWeaselHandler : public weasel::RequestHandler {
                 EatLine eat,
                 bool consume_commit = true);
   void _ReadClientInfo(WeaselSessionId ipc_id, LPWSTR buffer);
+  void _NotifyInputBoundary(WeaselSessionId ipc_id, const char* reason);
   void _GetCandidateInfo(weasel::CandidateInfo& cinfo, RimeContext& ctx);
   void _GetStatus(weasel::Status& stat,
                   WeaselSessionId ipc_id,
@@ -134,5 +140,5 @@ class RimeWithWeaselHandler : public weasel::RequestHandler {
   bool m_current_dark_mode;
   bool m_global_ascii_mode;
   int m_show_notifications_time;
-  DWORD m_pid;
+  WeaselSessionId m_last_session_id;
 };

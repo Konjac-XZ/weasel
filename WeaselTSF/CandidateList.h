@@ -9,6 +9,7 @@ class CCandidateList : public ITfIntegratableCandidateListUIElement,
  public:
   CCandidateList(com_ptr<WeaselTSF> pTextService);
   ~CCandidateList();
+  void BindService(WeaselTSF* service);
 
   // IUnknown
   STDMETHODIMP QueryInterface(REFIID riid, _Outptr_ void** ppvObj);
@@ -80,11 +81,12 @@ class CCandidateList : public ITfIntegratableCandidateListUIElement,
   std::unique_ptr<weasel::UI> _ui;
   DWORD _cRef;
   com_ptr<WeaselTSF> _tsf;
-  DWORD uiid;
+  DWORD uiid = 0;
   TfIntegratableCandidateListSelectionStyle _selectionStyle =
       STYLE_ACTIVE_SELECTION;
 
   BOOL _pbShow;
+  bool _starting = false;
   bool _uiStarted = false;
   weasel::UIStyle _style;
   bool _ui_warmed_up = false;

@@ -11,13 +11,39 @@ STDMETHODIMP WeaselTSF::OnUninitDocumentMgr(ITfDocumentMgr* pDocMgr) {
 
 STDMETHODIMP WeaselTSF::OnSetFocus(ITfDocumentMgr* pDocMgrFocus,
                                    ITfDocumentMgr* pDocMgrPrevFocus) {
+  if (!_pThreadMgr || _deactivating)
+    return S_OK;
+  const auto revision = _sinkRevision;
+  // Switching documents in a single TSF thread need not cause a keyboard
+  // focus or thread focus event. Never synthesize a FocusIn for this case.
+  const bool changed =
+      pDocMgrPrevFocus && pDocMgrFocus != pDocMgrPrevFocus &&
+      (!pDocMgrFocus ||
+       !com_ptr<ITfDocumentMgr>(pDocMgrPrevFocus).IsEqualObject(pDocMgrFocus));
+  if (revision != _sinkRevision)
+    return S_OK;
+  if (changed) {
+    if (_pEditSessionContext && _pEditSessionContext == _pTextEditSinkContext)
+      _detachedEditDocument = pDocMgrPrevFocus;
+    _ResetPendingEdits();
+    m_client.NotifyDocumentChange();
+  }
+  if (revision != _sinkRevision)
+    return S_OK;
   _InitTextEditSink(pDocMgrFocus);
+  // A nested focus change or Deactivate owns any subsequent registration.
+  if (revision + 1 != _sinkRevision || !_pThreadMgr || _deactivating)
+    return S_OK;
+  if (_pEditSessionContext && _pEditSessionContext == _pTextEditSinkContext)
+    _detachedEditDocument.Release();
 
   com_ptr<ITfDocumentMgr> pCandidateListDocumentMgr;
   com_ptr<ITfContext> pTfContext = _GetUIContextDocument();
   if ((nullptr != pTfContext) &&
-      SUCCEEDED(pTfContext->GetDocumentMgr(&pCandidateListDocumentMgr))) {
-    if (pCandidateListDocumentMgr != pDocMgrFocus) {
+      SUCCEEDED(pTfContext->GetDocumentMgr(&pCandidateListDocumentMgr)) &&
+      pCandidateListDocumentMgr && revision + 1 == _sinkRevision) {
+    if (!pDocMgrFocus ||
+        !pCandidateListDocumentMgr.IsEqualObject(pDocMgrFocus)) {
       _HideUI();
     } else {
       _ShowUI();

@@ -1,0 +1,7 @@
+{"id": "plain", "context": "还有", "expected_context": "还有", "code": "tlwj", "gold": "台湾"}
+{"id": "separate", "context": "嗯|，|听说她", "code": "dextli", "gold": "的学历", "expected_context": "听说她"}
+{"id": "long", "context": "你说", "code": "mytmtmqizfmeyh", "gold": "明天天气怎么样", "expected_context": "你说"}
+{"id": "empty", "context": "", "code": "mytmtmqizfmeyh", "gold": "明天天气怎么样", "expected_context": ""}
+{"id": "changed", "context": "想去", "code": "tlwj", "gold": "台湾", "expected_context": "想去"}
+{"id": "sentence", "context": "", "code": "jutifaxyuijmuinanm", "gold": "具体发行时间是哪年", "expected_context": ""}
+{"id": "same-code", "context": "重新", "code": "ugjixnxifuwu", "gold": "升级信息服务", "expected_context": "重新"}

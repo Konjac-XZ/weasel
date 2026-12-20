@@ -1,0 +1,24 @@
+[package]
+name = "msime-native"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "msime_native"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["avx512"]
+# Runtime dispatch. The host can still be built without these intrinsics on
+# pre-1.89 toolchains with --no-default-features.
+avx512 = ["chinese-ime-lm/avx512"]
+
+[dependencies]
+chinese-ime-lm = { path = "vendor/chinese-ime-lm" }
+rusqlite = { version = "0.38", features = ["bundled"] }
+unicode-bidi = "0.3.18"
+
+[profile.release]
+opt-level = 3
+lto = "thin"

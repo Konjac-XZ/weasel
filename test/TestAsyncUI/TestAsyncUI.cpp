@@ -285,7 +285,8 @@ void TestQueueBursts() {
   Check(!post(1, current_batch) && post(1, current_batch) && wakes == 6,
         "failed wakeup suppressed a subsequent wakeup");
   queue.Dispatch(live, paint);
-  Check(current_batch.disposed == 386, "ownership transferred on failed wakeup");
+  Check(current_batch.disposed == 386,
+        "ownership transferred on failed wakeup");
   queue.Stop();
 
   wakes = 0;
@@ -579,8 +580,9 @@ void TestDelayedKeyReplies() {
           "a later response overwrote the first commit");
     queue.Grant(reverse ? first : next);
     queue.Drain(consume);
-    Check(reply_count == 2 && committed == L"甲" && context.preedit.str == L"yi" &&
-              status.composing && !queue.Pending(),
+    Check(reply_count == 2 && committed == L"甲" &&
+              context.preedit.str == L"yi" && status.composing &&
+              !queue.Pending(),
           "delayed key replies out of order or replayed");
   }
   CloseHandle(receiver);
@@ -690,7 +692,8 @@ int main(int argc, char** argv) {
     std::filesystem::create_directories(user);
     std::filesystem::create_directories(logs);
     Write(root / "shared/default.yaml",
-          "config_version: '1'\nschema_list:\n  - schema: async_fixture\n");
+          "config_version: '1'\nschema_list:\n  - schema: async_fixture\n"
+          "switcher:\n  hotkeys: [F4]\n");
     const std::string weasel_config =
         "config_version: '1'\nshow_notifications: false\nglobal_ascii: true\n"
         "style:\n  inline_preedit: true\n  font_point: 12\n"
@@ -772,22 +775,25 @@ int main(int argc, char** argv) {
       Check(api->get_context(cursor_session, &raw), "read raw cursor context");
       const bool intact = raw.composition.preedit == engine_expected;
       const auto offset = [&](int bytes) {
-        return bytes == 0 ? 0 : MultiByteToWideChar(
-            CP_UTF8, MB_ERR_INVALID_CHARS, raw.composition.preedit, bytes,
-            nullptr, 0);
+        return bytes == 0 ? 0
+                          : MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                                raw.composition.preedit, bytes,
+                                                nullptr, 0);
       };
       Check(panel.preedit.attributes.size() == 1 &&
-                panel.preedit.attributes[0].range == weasel::TextRange(
-                    offset(raw.composition.sel_start),
-                    offset(raw.composition.sel_end),
-                    offset(raw.composition.cursor_pos)),
+                panel.preedit.attributes[0].range ==
+                    weasel::TextRange(offset(raw.composition.sel_start),
+                                      offset(raw.composition.sel_end),
+                                      offset(raw.composition.cursor_pos)),
             "preedit response changed selection/caret offsets");
       api->free_context(&raw);
       Check(intact, "preedit response changed engine composition");
     };
     check_cursor(L"ab\u2038", "ab\xe2\x80\xb8");
     api->set_caret_pos(cursor_session, 1);
-    check_cursor(L"a\u2038b", "a\xe2\x80\xb8" "b");
+    check_cursor(L"a\u2038b",
+                 "a\xe2\x80\xb8"
+                 "b");
     api->set_option(cursor_session, "soft_cursor", false);
     check_cursor(L"ab", "ab");
     instance.ClearComposition(cursor_ipc);
@@ -815,11 +821,34 @@ int main(int argc, char** argv) {
     Check(response.find(L"fallback:a") != std::wstring::npos,
           "fallback missing");
     const auto normal = latest;
-    // A normal key release must not cancel inference launched on key down.
-    instance.ProcessKeyEvent(
-        weasel::KeyEvent('a', ibus::Modifier::RELEASE_MASK), ipc,
-        [](std::wstring&) { return true; });
+    std::vector<std::string> boundaries;
+    auto boundary_observer =
+        contexts.at(normal.session)
+            ->property_update_notifier()
+            .connect([&](rime::Context* ctx, const std::string& name) {
+              if (name == "_weasel_input_boundary")
+                boundaries.push_back(ctx->get_property(name));
+            });
+    auto press = [&](UINT code, UINT mask = 0) {
+      return instance.ProcessKeyEvent(weasel::KeyEvent(code, mask), ipc,
+                                      [](std::wstring&) { return true; });
+    };
+    // Neither an ordinary release nor a modifier with no translation should
+    // discard in-flight work. Exercise the already queued result as well.
+    press('a', ibus::RELEASE_MASK);
+    press(ibus::Shift_L);
+    press(ibus::Shift_L, ibus::RELEASE_MASK);
+    press(ibus::F15);
     Check(Complete(normal), "worker result not accepted");
+    auto ignore = [](std::wstring&) { return true; };
+    Check(!instance.HighlightCandidateOnCurrentPage(0, ipc, ignore) &&
+              !instance.ChangePage(true, ipc, ignore),
+          "no-op mouse action changed the menu");
+    instance.SelectCandidateOnCurrentPage(1000, ipc);
+    press(ibus::Control_L);
+    press('c', ibus::CONTROL_MASK);
+    press(ibus::Control_L, ibus::RELEASE_MASK);
+    Check(boundaries.empty(), "modifier or copy crossed the editing boundary");
     Check(applied == 0, "worker applied result synchronously");
     Pump();
     Check(applied == 1 && notified == 1 && !displayed.cinfo.candies.empty() &&
@@ -845,8 +874,41 @@ int main(int argc, char** argv) {
     api->free_commit(&pending);
 
     instance.ClearComposition(ipc);
-    key('b');
+    Check(!press(ibus::Left) && !press(ibus::Delete) &&
+              boundaries == std::vector<std::string>{"edit", "edit"},
+          "document navigation and deletion failed to reset context");
+    boundaries.clear();
+    Check(!press(ibus::KP_9) && !press(ibus::KP_Add) &&
+              !press('Q', ibus::SHIFT_MASK) &&
+              boundaries == std::vector<std::string>{"edit", "edit", "edit"},
+          "literal and numpad passthrough left stale context");
+    boundaries.clear();
+    Check(press(ibus::F4), "failed to open scheme menu");
+    instance.FocusOut(0, ipc);
+    instance.UpdateInputPosition(RECT{}, ipc);
+    Check(boundaries.empty() &&
+              !instance.RefreshContext(ipc, [](std::wstring&) { return true; }),
+          "late position acquired focus while the scheme menu was open");
+    instance.FocusIn(0, ipc);
+    Check(
+        press(ibus::Escape) && boundaries == std::vector<std::string>{"focus"},
+        "missing deferred boundary when exiting the scheme menu");
+    boundaries.clear();
+    key('u');
+    auto other_document = latest;
+    instance.FocusOut(weasel::kDocumentChanged, ipc);
+    Check(boundaries == std::vector<std::string>{"focus"} &&
+              !Complete(other_document) &&
+              instance.RefreshContext(ipc, [](std::wstring&) { return true; }),
+          "document switch lost focus or retained the old document ticket");
+    instance.ClearComposition(ipc);
+    boundaries.clear();
+    key('t');
     auto old = latest;
+    Check(press(ibus::BackSpace) && !Complete(old) && boundaries.empty(),
+          "internal deletion kept old work or cleared committed context");
+    key('b');
+    old = latest;
     Check(Complete(old), "queue old result");
     key('c');
     Pump();
@@ -869,15 +931,41 @@ int main(int argc, char** argv) {
     notification.join();
     Pump();
     Check(notified == before + 1, "reserved property dispatch");
+
+    // The highlighted item changes even though the input and caret do not.
+    old = latest;
+    Check(Complete(old), "queue before in-menu navigation");
+    Check(press(ibus::Down), "in-menu navigation was not handled");
+    Pump();
+    Check(applied == 2 && !Complete(old),
+          "highlight change kept the old ticket");
+    Check(boundaries.empty(), "menu navigation discarded committed context");
+
+    key('g');
+    old = latest;
+    Check(Complete(old), "queue before document edit");
+    Check(!press('v', ibus::CONTROL_MASK), "fixture swallowed paste");
+    press('v', ibus::CONTROL_MASK | ibus::RELEASE_MASK);
+    Pump();
+    Check(applied == 2 && !Complete(old) &&
+              boundaries == std::vector<std::string>{"edit"},
+          "external edit failed to fence old work or notified twice");
+    Check(!press('v', ibus::CONTROL_MASK) && boundaries.size() == 2,
+          "repeated document edits must each notify the plugin");
+    key('i');
     old = latest;
     Check(Complete(old), "queue before focus out");
     instance.FocusOut(0, ipc);
+    Check(boundaries.size() == 3 && boundaries.back() == "focus",
+          "filter not notified synchronously on focus loss");
+    boundary_observer.disconnect();
     Pump();
     Check(applied == 2 && !Complete(old), "result survived focus loss");
     instance.FocusIn(0, ipc);
     key('d');
     old = latest;
     Check(Complete(old), "queue before session destruction");
+    const auto closed_ipc = ipc;
     instance.RemoveSession(ipc);
     Pump();
     Check(applied == 2 && !Complete(old),
@@ -889,6 +977,15 @@ int main(int argc, char** argv) {
     instance.ClearComposition(ipc);
     key('e');
     old = latest;
+    Check(ipc != closed_ipc, "new session reused a closed client ID");
+    instance.FocusOut(0, closed_ipc);
+    instance.FocusIn(0, closed_ipc);
+    instance.UpdateInputPosition(RECT{}, closed_ipc);
+    instance.ClearComposition(closed_ipc);
+    instance.CommitComposition(closed_ipc);
+    Check(instance.RefreshContext(ipc, [](std::wstring&) { return true; }) &&
+              contexts.at(old.session)->input() == "e" && Complete(old),
+          "late messages from a closed client disturbed the active session");
     instance.SetOption(ipc, "fixture_option", true);
     const auto option_job = latest;
     Check(option_job.session == old.session && option_job.ticket &&
@@ -901,10 +998,16 @@ int main(int argc, char** argv) {
     const auto first_ipc = ipc;
     const auto first_session = option_job.session;
     ipc = instance.AddSession(buffer.data());
+    Check(contexts.at(first_session)->get_property("_weasel_input_boundary") ==
+              "focus",
+          "opening a second session left the old work running");
     const auto second_ipc = ipc;
     key('f');
     const auto second_session = latest.session;
     instance.FocusIn(0, first_ipc);
+    Check(contexts.at(second_session)->get_property("_weasel_input_boundary") ==
+              "focus",
+          "implicit session switch did not fence the previous context");
     instance.SetOption(first_ipc, "ascii_mode", true);
     const auto first_option_job = latest;
     queries.clear();
@@ -921,11 +1024,20 @@ int main(int argc, char** argv) {
     }
     Check(second_option_job.ticket && first_option_job.session == first_session,
           "global option synchronization did not retranslate both sessions");
+    instance.UpdateInputPosition(RECT{35, 80, 37, 92}, second_ipc);
+    Check(
+        instance.RefreshContext(first_ipc, [](std::wstring&) { return true; }),
+        "a live background session took focus with its late layout");
     Check(Complete(first_option_job) && Complete(second_option_job),
           "global option refresh invalidated newly translated jobs");
     Pump();
     Check(displayed.cinfo.candies[0].str == L"async:e",
           "inactive session result replaced the active session candidates");
+    instance.CommitComposition(second_ipc);
+    instance.ClearComposition(second_ipc);
+    Check(
+        instance.RefreshContext(first_ipc, [](std::wstring&) { return true; }),
+        "late background commit or clear took focus from the active session");
     instance.RemoveSession(second_ipc);
     ipc = first_ipc;
     instance.SetOption(ipc, "ascii_mode", false);

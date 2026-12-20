@@ -1,4 +1,4 @@
-﻿#include "stdafx.h"
+#include "stdafx.h"
 
 #include <WeaselIPCData.h>
 #include <shellapi.h>
@@ -31,8 +31,12 @@ WeaselTSF::WeaselTSF() {
 
   _fCUASWorkaroundTested = _fCUASWorkaroundEnabled = FALSE;
 
-  _cand = new CCandidateList(this);
-
+  // Retain one module reference per process, independent of service objects.
+  // Both the exception filter and the registered panel class can outlive
+  // any one TSF apartment. Releasing a service must not unload those callbacks.
+  static LONG resident = 0;
+  if (!InterlockedExchange(&resident, 1))
+    DllAddRef();
   DllAddRef();
 }
 
@@ -97,6 +101,16 @@ STDMETHODIMP WeaselTSF::Activate(ITfThreadMgr* pThreadMgr,
 }
 
 STDMETHODIMP WeaselTSF::Deactivate() {
+  // A TSF host can deactivate synchronously from GetFocus, AdviseSink or
+  // SetValue. Let the outstanding call publish its cookie before teardown.
+  if (_activating) {
+    _deactivating = true;
+    return S_OK;
+  }
+  if (!_pThreadMgr || _deactivating)
+    return S_OK;
+  com_ptr<WeaselTSF> keepAlive(this);
+  _deactivating = true;
   m_client.SetNotificationWindow(nullptr);
   _DestroyAsyncWindow();
   _hasFocus = false;
@@ -115,11 +129,16 @@ STDMETHODIMP WeaselTSF::Deactivate() {
 
   _UninitThreadMgrEventSink();
 
-  _pThreadMgr = NULL;
-
-  _tfClientId = TF_CLIENTID_NULL;
-
+  _cand->EndUI();
   _cand->DestroyAll();
+  _pEditSessionContext.Release();
+  _detachedEditDocument.Release();
+  _FinalizeComposition();
+  _status.composing = false;
+  _pThreadMgr.Release();
+  _tfClientId = TF_CLIENTID_NULL;
+  _cand->BindService(nullptr);
+  _deactivating = false;
 
   return S_OK;
 }
@@ -127,6 +146,15 @@ STDMETHODIMP WeaselTSF::Deactivate() {
 STDMETHODIMP WeaselTSF::ActivateEx(ITfThreadMgr* pThreadMgr,
                                    TfClientId tfClientId,
                                    DWORD dwFlags) {
+  if (!pThreadMgr)
+    return E_INVALIDARG;
+  if (_pThreadMgr || _deactivating || _activating)
+    return E_UNEXPECTED;
+  com_ptr<WeaselTSF> keepAlive(this);
+  _activating = true;
+  // A client can hold the old UI element past Deactivate. Keep that element
+  // detached instead of giving it access to the new activation.
+  _cand.Attach(new CCandidateList(this));
   LoadWeaselLogLevelFromRegistry();
   com_ptr<ITfDocumentMgr> pDocMgrFocus;
   _activateFlags = dwFlags;
@@ -134,15 +162,15 @@ STDMETHODIMP WeaselTSF::ActivateEx(ITfThreadMgr* pThreadMgr,
   _pThreadMgr = pThreadMgr;
   _tfClientId = tfClientId;
 
-  if (!_InitThreadMgrEventSink())
+  if (_deactivating || !_InitThreadMgrEventSink() || _deactivating)
     goto ExitError;
 
-  if ((_pThreadMgr->GetFocus(&pDocMgrFocus) == S_OK) &&
-      (pDocMgrFocus != NULL)) {
+  if ((_pThreadMgr->GetFocus(&pDocMgrFocus) == S_OK) && pDocMgrFocus &&
+      !_deactivating) {
     _InitTextEditSink(pDocMgrFocus);
   }
 
-  if (!_InitKeyEventSink())
+  if (_deactivating || !_InitKeyEventSink() || _deactivating)
     goto ExitError;
 
   // if (!_InitDisplayAttributeGuidAtom())
@@ -151,33 +179,40 @@ STDMETHODIMP WeaselTSF::ActivateEx(ITfThreadMgr* pThreadMgr,
   // like some opengl stuff
   _InitDisplayAttributeGuidAtom();
 
-  if (!_InitPreservedKey())
+  if (_deactivating || !_InitPreservedKey() || _deactivating)
     goto ExitError;
 
-  if (!_InitLanguageBar())
+  if (!_InitLanguageBar() || _deactivating)
     goto ExitError;
 
-  if (!_IsKeyboardOpen())
+  if (!_IsKeyboardOpen() && !_deactivating)
     _SetKeyboardOpen(TRUE);
 
-  if (!_InitCompartment())
+  if (_deactivating || !_InitCompartment() || _deactivating)
     goto ExitError;
-  if (!_InitThreadFocusSink())
+  if (!_InitThreadFocusSink() || _deactivating)
     goto ExitError;
 
-  if (!_CreateAsyncWindow())
+  if (!_CreateAsyncWindow() || _deactivating)
     goto ExitError;
   m_client.SetNotificationWindow(_asyncWindow);
   _EnsureServerConnected();
+  if (_deactivating)
+    goto ExitError;
 
+  _activating = false;
   return S_OK;
 
 ExitError:
+  _activating = false;
+  _deactivating = false;
   Deactivate();
   return E_FAIL;
 }
 
 STDMETHODIMP WeaselTSF::OnSetThreadFocus() {
+  if (!_pThreadMgr || _deactivating || !_cand)
+    return S_OK;
   _hasFocus = true;
   m_client.FocusIn();
   std::wstring _ToggleImeOnOpenClose{};
@@ -194,6 +229,8 @@ STDMETHODIMP WeaselTSF::OnSetThreadFocus() {
   return S_OK;
 }
 STDMETHODIMP WeaselTSF::OnKillThreadFocus() {
+  if (!_pThreadMgr || _deactivating || !_cand)
+    return S_OK;
   _hasFocus = false;
   m_client.FocusOut();
   _AbortComposition();
@@ -282,7 +319,8 @@ bool WeaselTSF::_EnsureServerConnected() {
         // The delayed reconnect must not outlive this TSF apartment or DLL.
         if (_asyncWindow &&
             !SetTimer(_asyncWindow, kReconnectTimer, 500, nullptr))
-          LOG(WARNING) << "Cannot schedule server reconnect: " << GetLastError();
+          LOG(WARNING) << "Cannot schedule server reconnect: "
+                       << GetLastError();
       }
       if (hMutex) {
         CloseHandle(hMutex);

@@ -1,0 +1,40 @@
+{"model": "sentence-model.safetensors", "context": "", "candidates": ["方案", "反感", "翻案"], "scores": [-5.462419, -6.666676, -9.484454], "pick": 0}
+{"model": "sentence-model.safetensors", "context": "中国的", "candidates": ["首度", "首都", "手都"], "scores": [-6.647365, -4.722021, -6.474394], "pick": 1}
+{"model": "sentence-model.safetensors", "context": "中国的", "candidates": ["首都机场", "首度记者", "首都机厂", "首都"], "scores": [-4.883018, -5.624118, -5.979827, -4.722021], "pick": 3}
+{"model": "sentence-model.safetensors", "context": "中国的", "candidates": ["首都机厂", "首都机场", "首都机场"], "scores": [-5.979827, -4.883018, -4.883018], "pick": 1}
+{"model": "sentence-model.safetensors", "context": "天气预报说，明天", "candidates": ["会下雨", "会下于", "回夏雨"], "scores": [-3.699521, -6.506691, -6.781588], "pick": 0}
+{"model": "sentence-model.safetensors", "context": "天气预报说明天", "candidates": ["会下雨", "会下于", "回夏雨"], "scores": [-3.754604, -6.71198, -7.03578], "pick": 0}
+{"model": "sentence-model.safetensors", "context": "今天开会。\n", "candidates": ["明天再说", "明天在说", "明天再"], "scores": [-4.392414, -5.110997, -4.718233], "pick": 0}
+{"model": "sentence-model.safetensors", "context": "", "candidates": ["我", "握", "窝"], "scores": [-2.628823, -9.670589, -10.657221], "pick": 0}
+{"model": "sentence-model.safetensors", "context": "🧩", "candidates": ["北京", "背景", "背影"], "scores": [-4.446733, -5.473668, -6.655182], "pick": 0}
+{"model": "sentence-model.safetensors", "context": "沿着河岸慢慢走过一座木桥，沿着河岸慢慢走过一座木桥，沿着河岸慢慢走过一座木桥，沿着河岸慢慢走过一座木桥，沿着河岸慢慢走过一座木桥，到达", "candidates": ["目的地", "木笛的", "墓地的"], "scores": [-5.212046, -6.406555, -4.677217], "pick": 2}
+{"model": "sentence-model-desktop.safetensors", "context": "", "candidates": ["方案", "反感", "翻案"], "scores": [-5.909334, -7.036743, -8.819448], "pick": 0}
+{"model": "sentence-model-desktop.safetensors", "context": "中国的", "candidates": ["首度", "首都", "手都"], "scores": [-6.117628, -3.931372, -7.171149], "pick": 1}
+{"model": "sentence-model-desktop.safetensors", "context": "中国的", "candidates": ["首都机场", "首度记者", "首都机厂", "首都"], "scores": [-3.105627, -5.439052, -4.633865, -3.931372], "pick": 0}
+{"model": "sentence-model-desktop.safetensors", "context": "中国的", "candidates": ["首都机厂", "首都机场", "首都机场"], "scores": [-4.633865, -3.105627, -3.105627], "pick": 1}
+{"model": "sentence-model-desktop.safetensors", "context": "天气预报说，明天", "candidates": ["会下雨", "会下于", "回夏雨"], "scores": [-2.843713, -6.298933, -6.264675], "pick": 0}
+{"model": "sentence-model-desktop.safetensors", "context": "天气预报说明天", "candidates": ["会下雨", "会下于", "回夏雨"], "scores": [-2.973916, -6.454095, -7.009678], "pick": 0}
+{"model": "sentence-model-desktop.safetensors", "context": "今天开会。\n", "candidates": ["明天再说", "明天在说", "明天再"], "scores": [-3.85421, -5.202877, -3.974383], "pick": 0}
+{"model": "sentence-model-desktop.safetensors", "context": "", "candidates": ["我", "握", "窝"], "scores": [-2.467457, -9.681538, -10.053228], "pick": 0}
+{"model": "sentence-model-desktop.safetensors", "context": "🧩", "candidates": ["北京", "背景", "背影"], "scores": [-5.409271, -6.873832, -7.820227], "pick": 0}
+{"model": "sentence-model-desktop.safetensors", "context": "沿着河岸慢慢走过一座木桥，沿着河岸慢慢走过一座木桥，沿着河岸慢慢走过一座木桥，沿着河岸慢慢走过一座木桥，沿着河岸慢慢走过一座木桥，到达", "candidates": ["目的地", "木笛的", "墓地的"], "scores": [-2.53187, -6.385317, -3.962269], "pick": 0}
+{"model": "rerank-6x256.safetensors", "context": "", "candidates": ["方案", "反感", "翻案"], "scores": [-4.789375, -7.02048, -9.983463], "pick": 0}
+{"model": "rerank-6x256.safetensors", "context": "中国的", "candidates": ["首度", "首都", "手都"], "scores": [-6.277213, -3.602127, -7.411626], "pick": 1}
+{"model": "rerank-6x256.safetensors", "context": "中国的", "candidates": ["首都机场", "首度记者", "首都机厂", "首都"], "scores": [-2.880296, -5.209512, -4.838345, -3.602127], "pick": 0}
+{"model": "rerank-6x256.safetensors", "context": "中国的", "candidates": ["首都机厂", "首都机场", "首都机场"], "scores": [-4.838345, -2.880296, -2.880296], "pick": 1}
+{"model": "rerank-6x256.safetensors", "context": "天气预报说，明天", "candidates": ["会下雨", "会下于", "回夏雨"], "scores": [-2.766565, -5.833514, -8.353338], "pick": 0}
+{"model": "rerank-6x256.safetensors", "context": "天气预报说明天", "candidates": ["会下雨", "会下于", "回夏雨"], "scores": [-3.120304, -6.126982, -8.75757], "pick": 0}
+{"model": "rerank-6x256.safetensors", "context": "今天开会。\n", "candidates": ["明天再说", "明天在说", "明天再"], "scores": [-3.527446, -4.778585, -3.933261], "pick": 0}
+{"model": "rerank-6x256.safetensors", "context": "", "candidates": ["我", "握", "窝"], "scores": [-4.29323, -9.433596, -9.841258], "pick": 0}
+{"model": "rerank-6x256.safetensors", "context": "🧩", "candidates": ["北京", "背景", "背影"], "scores": [-5.228009, -5.793129, -6.037251], "pick": 0}
+{"model": "rerank-6x256.safetensors", "context": "沿着河岸慢慢走过一座木桥，沿着河岸慢慢走过一座木桥，沿着河岸慢慢走过一座木桥，沿着河岸慢慢走过一座木桥，沿着河岸慢慢走过一座木桥，到达", "candidates": ["目的地", "木笛的", "墓地的"], "scores": [-1.329352, -5.982222, -3.838265], "pick": 0}
+{"model": "rerank-8x448.safetensors", "context": "", "candidates": ["方案", "反感", "翻案"], "scores": [-4.653658, -6.629228, -8.662802], "pick": 0}
+{"model": "rerank-8x448.safetensors", "context": "中国的", "candidates": ["首度", "首都", "手都"], "scores": [-6.556295, -4.161139, -7.59242], "pick": 1}
+{"model": "rerank-8x448.safetensors", "context": "中国的", "candidates": ["首都机场", "首度记者", "首都机厂", "首都"], "scores": [-3.222071, -5.306453, -5.361758, -4.161139], "pick": 0}
+{"model": "rerank-8x448.safetensors", "context": "中国的", "candidates": ["首都机厂", "首都机场", "首都机场"], "scores": [-5.361758, -3.222071, -3.222071], "pick": 1}
+{"model": "rerank-8x448.safetensors", "context": "天气预报说，明天", "candidates": ["会下雨", "会下于", "回夏雨"], "scores": [-2.205813, -5.316728, -6.869908], "pick": 0}
+{"model": "rerank-8x448.safetensors", "context": "天气预报说明天", "candidates": ["会下雨", "会下于", "回夏雨"], "scores": [-2.124376, -5.556884, -6.937108], "pick": 0}
+{"model": "rerank-8x448.safetensors", "context": "今天开会。\n", "candidates": ["明天再说", "明天在说", "明天再"], "scores": [-3.012323, -4.393711, -3.213373], "pick": 0}
+{"model": "rerank-8x448.safetensors", "context": "", "candidates": ["我", "握", "窝"], "scores": [-4.490576, -9.308074, -9.781916], "pick": 0}
+{"model": "rerank-8x448.safetensors", "context": "🧩", "candidates": ["北京", "背景", "背影"], "scores": [-4.344601, -5.174942, -5.839614], "pick": 0}
+{"model": "rerank-8x448.safetensors", "context": "沿着河岸慢慢走过一座木桥，沿着河岸慢慢走过一座木桥，沿着河岸慢慢走过一座木桥，沿着河岸慢慢走过一座木桥，沿着河岸慢慢走过一座木桥，到达", "candidates": ["目的地", "木笛的", "墓地的"], "scores": [-1.744635, -7.761587, -4.335222], "pick": 0}
