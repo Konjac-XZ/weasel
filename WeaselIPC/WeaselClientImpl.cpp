@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "WeaselClientImpl.h"
 #include <StringAlgorithm.hpp>
+#include <WeaselTrace.h>
 
 using namespace weasel;
 
@@ -204,13 +205,45 @@ bool ClientImpl::_WriteClientInfo() {
   return true;
 }
 
+// Never copy wParam into the trace: it can contain a key or a caret position.
+static const char* RequestStage(WEASEL_IPC_COMMAND command) {
+  switch (command) {
+    case WEASEL_IPC_ECHO: return "rpc.echo";
+    case WEASEL_IPC_PROCESS_KEY_EVENT: return "rpc.key";
+    case WEASEL_IPC_START_SESSION: return "rpc.start";
+    case WEASEL_IPC_END_SESSION: return "rpc.end";
+    case WEASEL_IPC_FOCUS_IN: return "rpc.focus_in";
+    case WEASEL_IPC_FOCUS_OUT: return "rpc.focus_out";
+    case WEASEL_IPC_UPDATE_INPUT_POS: return "rpc.position";
+    case WEASEL_IPC_COMMIT_COMPOSITION: return "rpc.commit";
+    case WEASEL_IPC_CLEAR_COMPOSITION: return "rpc.clear";
+    case WEASEL_IPC_SELECT_CANDIDATE_ON_CURRENT_PAGE: return "rpc.select";
+    case WEASEL_IPC_HIGHLIGHT_CANDIDATE_ON_CURRENT_PAGE: return "rpc.highlight";
+    case WEASEL_IPC_CHANGE_PAGE: return "rpc.page";
+    case WEASEL_IPC_REFRESH_CONTEXT: return "rpc.refresh";
+    default: return "rpc.other";
+  }
+}
+
 DWORD ClientImpl::_SendMessage(WEASEL_IPC_COMMAND Msg,
                                DWORD wParam,
                                DWORD lParam) {
+  trace::Span request(RequestStage(Msg), 0);
+  trace::Session(session_id);
+  using Delivery = decltype(channel)::Delivery;
+  Delivery state = Delivery::Unsent;
   try {
     PipeMessage req{Msg, wParam, lParam};
-    return channel.Transact(req);
+    return channel.Transact(req, &state);
   } catch (DWORD /* ex */) {
+    if (state == Delivery::AwaitingReply) {
+      trace::Mark("rpc.reply_unknown");
+      // The server may already have applied the key. TSF cannot safely
+      // dispatch the same key a second time as literal input.
+      if (Msg == WEASEL_IPC_PROCESS_KEY_EVENT)
+        return TRUE;
+    }
+    trace::Mark("rpc.error");
     return 0;
   }
 }

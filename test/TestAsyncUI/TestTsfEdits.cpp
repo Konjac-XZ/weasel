@@ -436,6 +436,22 @@ int main() {
     service.OnSetFocus(FALSE);
     service.OnSetFocus(TRUE);
   };
+  // Simulate a host retaining the write lock for an entire typing burst.
+  // Grant the last request first and deliver every stale callback afterward.
+  std::wstring expected;
+  for (int i = 0; i < 128; ++i) {
+    auto fragment = std::to_wstring(i) + L"甲";
+    expected += fragment;
+    key(L"action=commit,status\ncommit=" + fragment +
+        L"\nstatus.composing=0\n.\n");
+  }
+  Check(commits.empty() && keys.size() == 128, "burst escaped edit lock");
+  Grant(keys, keys.size() - 1);
+  Check(commits == expected, "burst reordered or lost commits");
+  while (!keys.empty())
+    Grant(keys);
+  Check(commits == expected, "late callbacks duplicated commits");
+  commits.clear();
   key(kCommit);
   key(kPreedit);
   service.OnSetFocus(&document, nullptr);

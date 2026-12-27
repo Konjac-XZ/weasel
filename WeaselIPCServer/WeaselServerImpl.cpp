@@ -1,10 +1,11 @@
-﻿#include "stdafx.h"
+#include "stdafx.h"
 #include "WeaselServerImpl.h"
 #include <mutex>
 #include <Windows.h>
 #include <resource.h>
 #include <WeaselUtility.h>
 #include <WeaselAsync.h>
+#include <WeaselTrace.h>
 
 namespace weasel {
 class PipeServer : public PipeChannel<DWORD, PipeMessage>,
@@ -45,10 +46,12 @@ LRESULT ServerImpl::OnAsyncUI(UINT uMsg,
   // Never block the window thread on that lock (including during shutdown).
   std::unique_lock<std::mutex> lock(g_api_mutex, std::try_to_lock);
   if (!lock.owns_lock()) {
+    trace::Mark("async.deferred");
     if (!SetTimer(kAsyncUITimer, 10) && !AsyncUI::instance().RetryWakeup())
       LOG(WARNING) << "Cannot reschedule async UI dispatch: " << GetLastError();
     return 0;
   }
+  trace::Span owner("api.hold");
   KillTimer(kAsyncUITimer);
   if (m_pRequestHandler)
     m_pRequestHandler->ProcessAsyncNotifications();
@@ -96,6 +99,8 @@ LRESULT ServerImpl::OnColorChange(UINT uMsg,
   }
   if (!m_pRequestHandler || *m_stopping)
     return 0;
+  trace::Span owner("api.hold");
+  trace::Span color("server.theme");
   if (IsUserDarkMode() != m_darkMode) {
     m_darkMode = IsUserDarkMode();
     m_pRequestHandler->UpdateColorTheme(m_darkMode);
@@ -153,6 +158,7 @@ LRESULT ServerImpl::OnCommand(UINT uMsg,
     PostMessage(uMsg, wParam, lParam);
     return 0;
   }
+  trace::Span owner("api.hold");
   return DispatchCommand(uMsg, wParam, lParam, bHandled);
 }
 
@@ -160,6 +166,7 @@ LRESULT ServerImpl::DispatchCommand(UINT uMsg,
                                     WPARAM wParam,
                                     LPARAM lParam,
                                     BOOL& bHandled) {
+  weasel::trace::Span timing("server.command");
   if (!m_pRequestHandler || *m_stopping)
     return 0;
   UINT uID = LOWORD(wParam);
@@ -190,6 +197,7 @@ LRESULT ServerImpl::OnServiceNotifyMessage(UINT uMsg,
   // without holding g_api_mutex, so that Shell_NotifyIcon inside the tray
   // update can never deadlock against the taskbar UI thread.
   if (m_trayRefreshCallback) {
+    trace::Span apply("tray.apply");
     m_trayRefreshCallback();
   }
   return 0;
@@ -238,16 +246,48 @@ int ServerImpl::Run() {
   //
   auto listener = [this, stopping = m_stopping](
                       PipeMessage msg, PipeServer::Respond resp) -> void {
+    const char* client = msg.Msg == WEASEL_IPC_PROCESS_KEY_EVENT ? "rpc.key"
+                         : msg.Msg == WEASEL_IPC_ECHO ? "rpc.echo"
+                         : msg.Msg == WEASEL_IPC_REFRESH_CONTEXT ? "rpc.refresh"
+                         : nullptr;
+    trace::Span request("server.request",
+                        trace::FindRequest(trace::Current().peer, msg.lParam, client));
+    // Only these operations carry a session ID in lParam. In particular,
+    // never trace command parameters or key data as identifiers.
+    switch (msg.Msg) {
+      case WEASEL_IPC_ECHO:
+      case WEASEL_IPC_END_SESSION:
+      case WEASEL_IPC_PROCESS_KEY_EVENT:
+      case WEASEL_IPC_FOCUS_IN:
+      case WEASEL_IPC_FOCUS_OUT:
+      case WEASEL_IPC_UPDATE_INPUT_POS:
+      case WEASEL_IPC_COMMIT_COMPOSITION:
+      case WEASEL_IPC_CLEAR_COMPOSITION:
+      case WEASEL_IPC_SELECT_CANDIDATE_ON_CURRENT_PAGE:
+      case WEASEL_IPC_HIGHLIGHT_CANDIDATE_ON_CURRENT_PAGE:
+      case WEASEL_IPC_CHANGE_PAGE:
+      case WEASEL_IPC_REFRESH_CONTEXT:
+        trace::Session(msg.lParam);
+        break;
+      default:
+        break;
+    }
     DWORD result = 0;
     {
-      std::lock_guard guard(g_api_mutex);
+      std::unique_lock<std::mutex> guard(g_api_mutex, std::defer_lock);
+      {
+        trace::Span wait("api.wait");
+        guard.lock();
+      }
+      trace::Span owner("api.hold");
       if (*stopping)
         return;
       result = HandlePipeMessage(msg);
     }
     // The response buffer is thread-local and complete. A stalled client's
-    // WriteFile/FlushFileBuffers must never retain the engine lock. The pipe
+    // Pipe writes must never retain the engine lock. The pipe
     // worker owns its channel; after stopping it cannot access ServerImpl.
+    trace::Span reply("server.send");
     resp(result);
   };
   pipeThread = std::make_unique<boost::thread>(
@@ -263,11 +303,15 @@ int ServerImpl::Run() {
   // the API lock. Dispatch those messages while waiting; never block the UI
   // thread on the lock or unload plugins while a worker still uses librime.
   std::unique_lock<std::mutex> lock(g_api_mutex, std::defer_lock);
-  while (!lock.try_lock()) {
-    MSG message;
-    PeekMessage(&message, nullptr, 0, 0, PM_NOREMOVE);
-    Sleep(1);
+  {
+    trace::Span wait("api.wait");
+    while (!lock.try_lock()) {
+      MSG message;
+      PeekMessage(&message, nullptr, 0, 0, PM_NOREMOVE);
+      Sleep(1);
+    }
   }
+  trace::Span owner("api.hold");
   if (m_pRequestHandler) {
     m_pRequestHandler->Finalize();
     m_pRequestHandler = nullptr;
@@ -276,6 +320,7 @@ int ServerImpl::Run() {
 }
 
 DWORD ServerImpl::OnEcho(WEASEL_IPC_COMMAND uMsg, DWORD wParam, DWORD lParam) {
+  weasel::trace::Span timing("server.echo");
   if (!m_pRequestHandler)
     return 0;
   return m_pRequestHandler->FindSession(lParam);
@@ -284,6 +329,7 @@ DWORD ServerImpl::OnEcho(WEASEL_IPC_COMMAND uMsg, DWORD wParam, DWORD lParam) {
 DWORD ServerImpl::OnStartSession(WEASEL_IPC_COMMAND uMsg,
                                  DWORD wParam,
                                  DWORD lParam) {
+  weasel::trace::Span timing("server.start");
   if (!m_pRequestHandler)
     return 0;
   return m_pRequestHandler->AddSession(
@@ -297,6 +343,7 @@ DWORD ServerImpl::OnStartSession(WEASEL_IPC_COMMAND uMsg,
 DWORD ServerImpl::OnEndSession(WEASEL_IPC_COMMAND uMsg,
                                DWORD wParam,
                                DWORD lParam) {
+  weasel::trace::Span timing("server.end");
   if (!m_pRequestHandler)
     return 0;
   return m_pRequestHandler->RemoveSession(lParam);
@@ -305,6 +352,7 @@ DWORD ServerImpl::OnEndSession(WEASEL_IPC_COMMAND uMsg,
 DWORD ServerImpl::OnKeyEvent(WEASEL_IPC_COMMAND uMsg,
                              DWORD wParam,
                              DWORD lParam) {
+  weasel::trace::Span timing("server.key");
   if (!m_pRequestHandler /* || !m_pSharedMemory*/)
     return 0;
 
@@ -325,6 +373,7 @@ DWORD ServerImpl::OnShutdownServer(WEASEL_IPC_COMMAND uMsg,
 DWORD ServerImpl::OnFocusIn(WEASEL_IPC_COMMAND uMsg,
                             DWORD wParam,
                             DWORD lParam) {
+  weasel::trace::Span timing("server.focus_in");
   if (!m_pRequestHandler)
     return 0;
   m_pRequestHandler->FocusIn(wParam, lParam);
@@ -334,6 +383,7 @@ DWORD ServerImpl::OnFocusIn(WEASEL_IPC_COMMAND uMsg,
 DWORD ServerImpl::OnFocusOut(WEASEL_IPC_COMMAND uMsg,
                              DWORD wParam,
                              DWORD lParam) {
+  weasel::trace::Span timing("server.focus_out");
   if (!m_pRequestHandler)
     return 0;
   m_pRequestHandler->FocusOut(wParam, lParam);
@@ -343,6 +393,7 @@ DWORD ServerImpl::OnFocusOut(WEASEL_IPC_COMMAND uMsg,
 DWORD ServerImpl::OnUpdateInputPosition(WEASEL_IPC_COMMAND uMsg,
                                         DWORD wParam,
                                         DWORD lParam) {
+  weasel::trace::Span timing("server.position");
   if (!m_pRequestHandler)
     return 0;
   /*
@@ -385,6 +436,7 @@ DWORD ServerImpl::OnUpdateInputPosition(WEASEL_IPC_COMMAND uMsg,
 DWORD ServerImpl::OnStartMaintenance(WEASEL_IPC_COMMAND uMsg,
                                      DWORD wParam,
                                      DWORD lParam) {
+  weasel::trace::Span timing("server.maintenance_start");
   if (m_pRequestHandler)
     m_pRequestHandler->StartMaintenance();
   return 0;
@@ -393,6 +445,7 @@ DWORD ServerImpl::OnStartMaintenance(WEASEL_IPC_COMMAND uMsg,
 DWORD ServerImpl::OnEndMaintenance(WEASEL_IPC_COMMAND uMsg,
                                    DWORD wParam,
                                    DWORD lParam) {
+  weasel::trace::Span timing("server.maintenance_end");
   if (m_pRequestHandler)
     m_pRequestHandler->EndMaintenance();
   return 0;
@@ -401,6 +454,7 @@ DWORD ServerImpl::OnEndMaintenance(WEASEL_IPC_COMMAND uMsg,
 DWORD ServerImpl::OnCommitComposition(WEASEL_IPC_COMMAND uMsg,
                                       DWORD wParam,
                                       DWORD lParam) {
+  weasel::trace::Span timing("server.commit");
   if (m_pRequestHandler)
     m_pRequestHandler->CommitComposition(lParam);
   return 0;
@@ -409,6 +463,7 @@ DWORD ServerImpl::OnCommitComposition(WEASEL_IPC_COMMAND uMsg,
 DWORD ServerImpl::OnClearComposition(WEASEL_IPC_COMMAND uMsg,
                                      DWORD wParam,
                                      DWORD lParam) {
+  weasel::trace::Span timing("server.clear");
   if (m_pRequestHandler)
     m_pRequestHandler->ClearComposition(lParam);
   return 0;
@@ -417,6 +472,7 @@ DWORD ServerImpl::OnClearComposition(WEASEL_IPC_COMMAND uMsg,
 DWORD ServerImpl::OnSelectCandidateOnCurrentPage(WEASEL_IPC_COMMAND uMsg,
                                                  DWORD wParam,
                                                  DWORD lParam) {
+  weasel::trace::Span timing("server.select");
   if (m_pRequestHandler)
     m_pRequestHandler->SelectCandidateOnCurrentPage(wParam, lParam);
   return 0;
@@ -425,6 +481,7 @@ DWORD ServerImpl::OnSelectCandidateOnCurrentPage(WEASEL_IPC_COMMAND uMsg,
 DWORD ServerImpl::OnHighlightCandidateOnCurrentPage(WEASEL_IPC_COMMAND uMsg,
                                                     DWORD wParam,
                                                     DWORD lParam) {
+  weasel::trace::Span timing("server.highlight");
   if (m_pRequestHandler) {
     auto eat = [this](std::wstring& msg) -> bool {
       *channel << msg;
@@ -438,6 +495,7 @@ DWORD ServerImpl::OnHighlightCandidateOnCurrentPage(WEASEL_IPC_COMMAND uMsg,
 DWORD ServerImpl::OnChangePage(WEASEL_IPC_COMMAND uMsg,
                                DWORD wParam,
                                DWORD lParam) {
+  weasel::trace::Span timing("server.page");
   if (m_pRequestHandler) {
     auto eat = [this](std::wstring& msg) -> bool {
       *channel << msg;
@@ -495,6 +553,7 @@ DWORD ServerImpl::HandlePipeMessage(PipeMessage pipe_msg) {
 DWORD ServerImpl::OnRefreshContext(WEASEL_IPC_COMMAND uMsg,
                                    DWORD wParam,
                                    DWORD lParam) {
+  weasel::trace::Span timing("server.refresh");
   return m_pRequestHandler &&
          m_pRequestHandler->RefreshContext(lParam, [this](std::wstring& msg) {
            *channel << msg;
@@ -528,9 +587,15 @@ PipeServer::ServerRunner PipeServer::GetServerRunner(
 
 void PipeServer::_ProcessPipeThread(HANDLE pipe, ServerHandler const& handler) {
   try {
+    // One worker serves one connected pipe. A failed PID lookup should
+    // only disable peer correlation and never affect input.
+    ULONG pid = 0;
+    if (!::GetNamedPipeClientProcessId(pipe, &pid))
+      pid = 0;
     for (;;) {
       Res msg;
       _Receive(pipe, &msg, sizeof(msg));
+      trace::PeerScope peer(pid);
       handler(msg, [this, pipe](Msg resp) { _Send(pipe, resp); });
     }
   } catch (...) {

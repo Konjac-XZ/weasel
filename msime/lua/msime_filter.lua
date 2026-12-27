@@ -12,7 +12,20 @@ local function dependencies(ctx)
     for i, name in ipairs(option_names) do values[i] = ctx:get_option(name) and "1" or "0" end
     return table.concat(values)
 end
+-- The diagnostic module is optional. No text or key data crosses its API.
+local function load_trace(root)
+    local loader = package.loadlib(root .. "/lua/msime_trace_v1.dll", "luaopen_msime_trace_v1")
+    if not loader then return end
+    local trace = loader()
+    if type(trace) ~= "table" then return end
+    for _, stage in ipairs({"scan", "cancel", "prefill", "history_score", "history_record",
+                            "dual", "async", "fast", "review"}) do
+        if type(trace[stage]) ~= "function" then return end
+    end
+    return trace
+end
 local function cancel_pending(env)
+    local _ <close> = env.msime_trace and env.msime_trace.cancel()
     if env.msime_async and env.msime_native.async_cancel then
         env.msime_native.async_cancel(env.msime_async)
     end
@@ -31,6 +44,7 @@ local function reset_neural(env)
     -- Restrict our view of Rime's history without changing other processors.
     env.msime_context_limit = 0
     if env.msime_native.prefill then
+        local _ <close> = env.msime_trace and env.msime_trace.prefill()
         env.msime_native.prefill(env.msime_async, env.msime_handles[1], nil)
     end
 end
@@ -51,6 +65,7 @@ function M.prefill(env, ctx)
     cancel_pending(env)
     if not env.msime_prefill then return end
     local text = context_text(ctx, nil, env)
+    local _ <close> = env.msime_trace and env.msime_trace.prefill()
     env.msime_native.prefill(env.msime_async, env.msime_handles[1], text)
 end
 local han = H.han
@@ -115,6 +130,8 @@ function M.init(env)
         return
     end
     env.msime_native = native
+    local trace_ok, trace = pcall(load_trace, root)
+    env.msime_trace = trace_ok and trace or nil
     env.msime_continuous = env.msime_dual and native.prefill and config:get_bool(ns .. "/continuous_context") ~= false
     env.msime_prefill = env.msime_dual and native.prefill and config:get_bool(ns .. "/prefill") ~= false
     env.msime_adaptive = config:get_bool(ns .. "/adaptive_review") ~= false
@@ -131,6 +148,7 @@ function M.init(env)
         local path = config:get_string(ns .. "/model_25m")
             or models .. (env.msime_dual and "rerank-8x448.safetensors" or "sentence-model-desktop.safetensors")
         local ok, async_handle = pcall(native.async_open, path, function(winner, ms)
+            local _ <close> = env.msime_trace and env.msime_trace.review()
             if env.msime_closed then return false end
             local current = env.engine.context
             local saved = env.msime_dependency
@@ -358,7 +376,11 @@ local function decide(buffer, ctx, seg, env, context)
                 end
             end
         end
-        local adjusted,v,status=env.msime_native.history_score(env.msime_history,a,b,rows)
+        local adjusted,v,status
+        do
+            local _ <close> = env.msime_trace and env.msime_trace.history_score()
+            adjusted,v,status=env.msime_native.history_score(env.msime_history,a,b,rows)
+        end
         ctx:set_property("msime_history_status",status or "score-failed")
         if adjusted then
             version=v
@@ -412,9 +434,11 @@ local function decide(buffer, ctx, seg, env, context)
     -- the small model previously promoted another candidate.
     local unified = env.msime_dual and env.msime_async and handle and native.dual_best_v3
     if unified then
+        local _ <close> = env.msime_trace and env.msime_trace.dual()
         index,status,elapsed,fast,why,ms,margin,delay=native.dual_best_v3(
             env.msime_async,context,texts,answers,trusted,evidence,policy,handle,ctx.input,env.msime_adaptive)
     elseif env.msime_async then
+        local _ <close> = env.msime_trace and env.msime_trace.async()
         index,status,elapsed=native.async_best_v2(env.msime_async,context,texts,answers,trusted,evidence,policy)
     end
     if status and status:find("unavailable",1,true) then
@@ -422,6 +446,7 @@ local function decide(buffer, ctx, seg, env, context)
     end
     if handle and (not env.msime_async or (env.msime_dual and status~="async-cached")) then
         if not unified then
+            local _ <close> = env.msime_trace and env.msime_trace.fast()
             fast,why,ms=native.best_v2(handle,context,texts,answers,trusted,evidence,policy)
             if status=="async-pending" and why=="timeout" and native.cancel then native.cancel(handle) end
         end
@@ -466,7 +491,11 @@ function M.func(input, env)
         local ok,value=pcall(context_text,ctx,seg,env)
         if ok and value then context=value else enabled=false;flushed=true;cancel_pending(env) end
     end
+    -- A suspended candidate iterator can outlive this request. Finish the
+    -- scan before the first yield, and let Lua close it on error paths.
+    local scan <close> = not flushed and env.msime_trace and env.msime_trace.scan()
     local function flush()
+        if scan then scan() end
         if #buffer==0 then cancel_pending(env);return end
         local ok,err=pcall(decide,buffer,ctx,seg,env,context)
         if not ok then cancel_pending(env);log.warning("msime: bypassed: "..tostring(err)) end
@@ -478,6 +507,7 @@ function M.func(input, env)
         else
             buffer[#buffer+1]=c
             if #buffer==1 and not M.facts(c,seg.start,#ctx.input,env,context) then
+                if scan then scan() end
                 cancel_pending(env);ctx:set_property("msime_status","protected-leader")
                 yield(c);buffer={};flushed=true
             elseif #buffer>=env.msime_limit then flush() end

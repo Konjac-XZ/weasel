@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include <WeaselTrace.h>
 #include <resource.h>
 #include <thread>
 #include <shellapi.h>
@@ -425,6 +426,7 @@ void WeaselTSF::_UninitLanguageBar() {
 }
 
 void WeaselTSF::_UpdateLanguageBar(weasel::Status stat) {
+  weasel::trace::Span stage("tsf.language_bar");
   if (!_pLangBarButton || !_pThreadMgr || !_cand || _deactivating)
     return;
   const com_ptr<WeaselTSF> self(this);

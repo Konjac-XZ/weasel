@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include <WeaselTrace.h>
 #include "WeaselTSF.h"
 #include "CandidateList.h"
 #include "ResponseParser.h"
@@ -24,6 +25,7 @@ class TrackedKeyEditSession : public CEditSession {
   STDMETHODIMP DoEditSession(TfEditCookie ec) override {
     if (!id_)
       return S_OK;
+    weasel::trace::Span granted("tsf.edit_grant", correlation_);
     return _pTextService->_DoTrackedKeyEdit(ec, _pContext, queue_,
                                             std::exchange(id_, 0));
   }
@@ -31,6 +33,7 @@ class TrackedKeyEditSession : public CEditSession {
  private:
   std::shared_ptr<weasel::KeyEditQueue> queue_;
   weasel::KeyEditQueue::Id id_;
+  const uint64_t correlation_ = weasel::trace::CurrentId();
 };
 
 class AsyncRefreshEditSession : public CEditSession {
@@ -41,15 +44,22 @@ class AsyncRefreshEditSession : public CEditSession {
                           std::shared_ptr<weasel::PendingEditState> state)
       : CEditSession(service, context),
         session_(session),
-        pending_(std::move(state)) {}
+        pending_(std::move(state)) {
+    pending_.state()->refresh_wait.Start("tsf.refresh_wait", correlation_);
+  }
   ~AsyncRefreshEditSession() override { Cancel(); }
   void Cancel() {
-    if (pending_.Complete())
+    if (pending_.Complete()) {
+      pending_.state()->refresh_wait.End();
+      weasel::trace::Span cancelled("tsf.refresh_cancel", correlation_);
       _pTextService->_RetryAsyncRefresh(session_, pending_.state());
+    }
   }
   STDMETHODIMP DoEditSession(TfEditCookie ec) override {
     if (!pending_.Complete())
       return S_OK;
+    pending_.state()->refresh_wait.End();
+    weasel::trace::Span apply("tsf.refresh_apply", correlation_);
     return _pTextService->_ApplyAsyncUI(ec, _pContext, session_,
                                         pending_.state());
   }
@@ -57,6 +67,7 @@ class AsyncRefreshEditSession : public CEditSession {
  private:
   DWORD session_;
   weasel::PendingEditGuard pending_;
+  const uint64_t correlation_ = weasel::trace::CurrentId();
 };
 }  // namespace
 
@@ -100,6 +111,7 @@ void WeaselTSF::_ResetPendingEdits(bool preserve_key_test) {
   if (++_asyncGeneration == kReconnectTimer)
     ++_asyncGeneration;
   _pendingKeyEdits->Clear();
+  _pendingAsyncEdits->refresh_wait.End();
   _pendingKeyEdits = std::make_shared<weasel::KeyEditQueue>();
   _pendingAsyncEdits = std::make_shared<weasel::PendingEditState>();
   if (!preserve_key_test)
@@ -115,6 +127,7 @@ void WeaselTSF::_ClearComposition() {
 }
 
 void WeaselTSF::_UpdateComposition(com_ptr<ITfContext> context) {
+  weasel::trace::Span snapshot("tsf.composition");
   if (!context || !_pThreadMgr || _retiringDocument || _deactivating ||
       (_IsComposing() && context != _pEditSessionContext))
     return;
@@ -133,6 +146,7 @@ void WeaselTSF::_UpdateComposition(com_ptr<ITfContext> context) {
   com_ptr<TrackedKeyEditSession> edit;
   edit.Attach(new TrackedKeyEditSession(this, context, _pendingKeyEdits, id));
   HRESULT result = E_FAIL;
+  weasel::trace::Span request("tsf.edit_request");
   HRESULT hr = context->RequestEditSession(
       _tfClientId, edit, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &result);
   if (FAILED(hr) || FAILED(result))
@@ -238,6 +252,8 @@ void WeaselTSF::_RefreshAsyncUI(DWORD session) {
     return;
   }
   const auto context = _pTextEditSinkContext;
+  weasel::trace::Span request("tsf.refresh_request", 0);
+  weasel::trace::Session(session);
   com_ptr<AsyncRefreshEditSession> edit;
   edit.Attach(
       new AsyncRefreshEditSession(this, context, session, _pendingAsyncEdits));

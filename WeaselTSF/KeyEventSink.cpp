@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include <WeaselTrace.h>
 #include "WeaselIPC.h"
 #include "WeaselTSF.h"
 #include <KeyEvent.h>
@@ -10,6 +11,7 @@ static int keyCountToSimulate = 0;
 
 bool WeaselTSF::_PrepareKeyContext(ITfContext* context,
                                    const weasel::KeyEvent& event) {
+  weasel::trace::Span stage("tsf.prepare");
   if (!context || !_pThreadMgr || _retiringDocument || _deactivating)
     return false;
   if ((!_pEditSessionContext || _pEditSessionContext == context) &&
@@ -75,6 +77,7 @@ bool WeaselTSF::_ProcessKeyEvent(ITfContext* context,
                                  WPARAM wParam,
                                  LPARAM lParam,
                                  BOOL* pfEaten) {
+  weasel::trace::Span stage("tsf.process");
   // The keyboard check calls the host's GetFocus/GetTop. Do not enqueue
   // this key in a different context if one of those calls moves focus.
   const auto queue = _pendingKeyEdits;
@@ -82,10 +85,13 @@ bool WeaselTSF::_ProcessKeyEvent(ITfContext* context,
   const bool focused = _hasFocus;
   // when _IsKeyboardDisabled don't eat the key,
   // when keyboard closable and keyboard closed, don't eat the key
-  if (!context || !_pThreadMgr || _retiringDocument || _deactivating ||
-      (_isToOpenClose && !_IsKeyboardOpen()) || _IsKeyboardDisabled()) {
-    *pfEaten = FALSE;
-    return false;
+  {
+    weasel::trace::Span check("tsf.keyboard");
+    if (!context || !_pThreadMgr || _retiringDocument || _deactivating ||
+        (_isToOpenClose && !_IsKeyboardOpen()) || _IsKeyboardDisabled()) {
+      *pfEaten = FALSE;
+      return false;
+    }
   }
 
   // if server connection is Not OK, don't eat it.
@@ -143,6 +149,7 @@ bool WeaselTSF::_ProcessKeyEvent(ITfContext* context,
 }
 
 STDMETHODIMP WeaselTSF::OnSetFocus(BOOL fForeground) {
+  weasel::trace::Span stage("tsf.focus");
   if (!_pThreadMgr || _deactivating)
     return S_OK;
   _hasFocus = !!fForeground;
@@ -175,6 +182,7 @@ STDMETHODIMP WeaselTSF::OnTestKeyDown(ITfContext* pContext,
     *pfEaten = TRUE;
     return S_OK;
   }
+  weasel::trace::Span key("tsf.key", 0);
   const bool sent = _ProcessKeyEvent(pContext, wParam, lParam, pfEaten);
   _fTestKeyDownPending = *pfEaten;
   if (sent)
@@ -191,6 +199,7 @@ STDMETHODIMP WeaselTSF::OnKeyDown(ITfContext* pContext,
     _fTestKeyDownPending = FALSE;
     *pfEaten = TRUE;
   } else {
+    weasel::trace::Span key("tsf.key", 0);
     if (_ProcessKeyEvent(pContext, wParam, lParam, pfEaten))
       _UpdateComposition(pContext);
   }
@@ -206,6 +215,7 @@ STDMETHODIMP WeaselTSF::OnTestKeyUp(ITfContext* pContext,
     *pfEaten = TRUE;
     return S_OK;
   }
+  weasel::trace::Span key("tsf.key", 0);
   const bool sent = _ProcessKeyEvent(pContext, wParam, lParam, pfEaten);
   _fTestKeyUpPending = *pfEaten;
   if (sent)
@@ -222,6 +232,7 @@ STDMETHODIMP WeaselTSF::OnKeyUp(ITfContext* pContext,
     _fTestKeyUpPending = FALSE;
     *pfEaten = TRUE;
   } else {
+    weasel::trace::Span key("tsf.key", 0);
     if (_ProcessKeyEvent(pContext, wParam, lParam, pfEaten))
       _UpdateComposition(pContext);
   }
