@@ -5,6 +5,7 @@
 #include <WeaselStyleColor.h>
 #include <WeaselUtility.h>
 #include <WeaselAsync.h>
+#include <WeaselTrace.h>
 
 #include <filesystem>
 #include <map>
@@ -45,6 +46,7 @@ struct KeyCaptureScope {
 // It contains no text and never changes librime's own commit history.
 void RimeWithWeaselHandler::_NotifyInputBoundary(WeaselSessionId ipc_id,
                                                  const char* reason) {
+  weasel::trace::Span timing("rime.boundary");
   const auto session = to_session_id(ipc_id);
   if (!session)
     return;
@@ -161,6 +163,7 @@ void _LoadAppOptions(RimeConfig* config, AppOptionsByAppName& app_options);
 
 void _RefreshTrayIcon(const RimeSessionId session_id,
                       const std::function<void()> _UpdateUICallback) {
+  trace::Span tray("tray.request");
   // Dangerous, don't touch
   static char app_name[256] = {0};
   auto ret = rime_api->get_property(session_id, "client_app", app_name,
@@ -202,6 +205,7 @@ void RimeWithWeaselHandler::_Setup(const RimeTraits* traits) {
       },
       [](RimeSessionId session, uint64_t ticket, WeaselAsyncApply apply,
          WeaselAsyncDispose dispose, void* result) -> Bool {
+        trace::Span post("async.post");
         return AsyncUI::instance().Post({session, ticket}, apply, dispose,
                                         result);
       }};
@@ -417,8 +421,12 @@ BOOL RimeWithWeaselHandler::ProcessKeyEvent(KeyEvent keyEvent,
   const char* input = rime_api->get_input(session_id);
   const std::string previous_input = input ? input : "";
   const auto previous_caret = rime_api->get_caret_pos(session_id);
-  Bool handled = rime_api->process_key(session_id, keyEvent.keycode,
-                                       expand_ibus_modifier(keyEvent.mask));
+  Bool handled;
+  {
+    trace::Span process("rime.process_key");
+    handled = rime_api->process_key(session_id, keyEvent.keycode,
+                                    expand_ibus_modifier(keyEvent.mask));
+  }
   if (!release && !handled && IsDocumentEdit(keyEvent)) {
     _NotifyInputBoundary(ipc_id, "edit");
   } else if (!key_scope.advanced) {
@@ -542,8 +550,10 @@ void RimeWithWeaselHandler::FocusOut(DWORD param, WeaselSessionId ipc_id) {
     m_ui->Hide();
   if (m_active_session == ipc_id)
     m_active_session = 0;
-  if (!m_disabled && RIME_API_AVAILABLE(rime_api, cleanup_stale_sessions))
+  if (!m_disabled && RIME_API_AVAILABLE(rime_api, cleanup_stale_sessions)) {
+    trace::Span cleanup("rime.cleanup");
     rime_api->cleanup_stale_sessions();
+  }
 }
 
 void RimeWithWeaselHandler::UpdateInputPosition(RECT const& rc,
@@ -654,6 +664,7 @@ void RimeWithWeaselHandler::_ReadClientInfo(WeaselSessionId ipc_id,
 
 void RimeWithWeaselHandler::_GetCandidateInfo(CandidateInfo& cinfo,
                                               RimeContext& ctx) {
+  weasel::trace::Span timing("rime.candidates");
   cinfo.candies.resize(ctx.menu.num_candidates);
   cinfo.comments.resize(ctx.menu.num_candidates);
   cinfo.labels.resize(ctx.menu.num_candidates);
@@ -721,6 +732,7 @@ void RimeWithWeaselHandler::SetAsyncWakeup(std::function<bool()> wakeup) {
 }
 
 void RimeWithWeaselHandler::ProcessAsyncNotifications() {
+  weasel::trace::Span timing("async.dispatch");
   if (m_disabled)
     return;
   AsyncUI::instance().Dispatch(
@@ -737,6 +749,8 @@ void RimeWithWeaselHandler::ProcessAsyncNotifications() {
         if (m_active_session && to_session_id(m_active_session) == session) {
           // Refresh only context/status. There is no unsolicited pipe response
           // and no consumption of committed text without a TSF edit session.
+          trace::Span notify("async.notify");
+          trace::Session(m_active_session);
           auto window =
               get_session_status(m_active_session).notification_window;
           if (window && !::PostMessage(window, WM_WEASEL_ASYNC_CLIENT,
@@ -766,6 +780,7 @@ bool RimeWithWeaselHandler::_IsDeployerRunning() {
 }
 
 void RimeWithWeaselHandler::_UpdateUI(WeaselSessionId ipc_id) {
+  weasel::trace::Span timing("rime.ui");
   EngineSessionScope scope(to_session_id(ipc_id));
   // if m_ui nullptr, _UpdateUI meaningless
   if (!m_ui)
@@ -918,6 +933,7 @@ void RimeWithWeaselHandler::_LoadAppInlinePreeditSet(WeaselSessionId ipc_id,
 }
 
 bool RimeWithWeaselHandler::_ShowMessage(Context& ctx, Status& status) {
+  weasel::trace::Span timing("ui.notification");
   std::lock_guard<std::mutex> lock(m_notifier_mutex);
   if (m_message_type.empty() || m_message_value.empty())
     return m_ui->IsCountingDown();
@@ -997,6 +1013,7 @@ inline std::string _GetLabelText(const std::vector<Text>& labels,
 bool RimeWithWeaselHandler::_Respond(WeaselSessionId ipc_id,
                                      EatLine eat,
                                      bool consume_commit) {
+  weasel::trace::Span timing("rime.respond");
   EngineSessionScope scope(to_session_id(ipc_id));
   std::wstring body;
   body.reserve(4096);
@@ -1051,7 +1068,12 @@ bool RimeWithWeaselHandler::_Respond(WeaselSessionId ipc_id,
   }
 
   RIME_STRUCT(RimeContext, ctx);
-  if (rime_api->get_context(session_id, &ctx)) {
+  Bool available;
+  {
+    trace::Span context("rime.context");
+    available = rime_api->get_context(session_id, &ctx);
+  }
+  if (available) {
     const std::array<int, 5> position = {
         ctx.composition.sel_start, ctx.composition.sel_end, ctx.menu.page_no,
         ctx.menu.highlighted_candidate_index, ctx.menu.num_candidates};
@@ -1155,6 +1177,7 @@ bool RimeWithWeaselHandler::_Respond(WeaselSessionId ipc_id,
       }
     }
     if (has_candidates) {
+      trace::Span serialize("rime.serialize");
       std::wstringstream ss;
       boost::archive::text_woarchive oa(ss);
 
@@ -1205,6 +1228,7 @@ bool RimeWithWeaselHandler::_Respond(WeaselSessionId ipc_id,
     }
     header = std::wstring(L"action=") + u8tow(actionList) + L"\n";
   }
+  trace::Span buffer("rime.buffer");
   if (!eat(header))
     return false;
 
@@ -1704,6 +1728,7 @@ static void _LoadAppOptions(RimeConfig* config,
 void RimeWithWeaselHandler::_GetStatus(Status& stat,
                                        WeaselSessionId ipc_id,
                                        Context& ctx) {
+  weasel::trace::Span timing("rime.status");
   SessionStatus& session_status = get_session_status(ipc_id);
   RimeSessionId session_id = session_status.session_id;
   RIME_STRUCT(RimeStatus, status);
@@ -1745,7 +1770,12 @@ void RimeWithWeaselHandler::_GetStatus(Status& stat,
 void RimeWithWeaselHandler::_GetContext(Context& weasel_context,
                                         RimeSessionId session_id) {
   RIME_STRUCT(RimeContext, ctx);
-  if (rime_api->get_context(session_id, &ctx)) {
+  Bool available;
+  {
+    trace::Span context("rime.context");
+    available = rime_api->get_context(session_id, &ctx);
+  }
+  if (available) {
     if (ctx.composition.length > 0) {
       weasel_context.preedit.str = u8tow(ctx.composition.preedit);
       if (ctx.composition.sel_start < ctx.composition.sel_end) {

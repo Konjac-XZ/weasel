@@ -94,7 +94,11 @@ local function on_commit(env, ctx)
         if blocked.contains(fragments, normalized) then H.clear(env); return end
         local a,b = H.context(env)
         if blocked.crosses_boundary(fragments, a .. b, normalized) then a,b = "","" end
-        local accepted, status = env.msime_native.history_record(env.msime_history, a,b,words,counts)
+        local accepted, status
+        do
+            local _ <close> = env.msime_trace and env.msime_trace.history_record()
+            accepted, status = env.msime_native.history_record(env.msime_history, a,b,words,counts)
+        end
         if not accepted then ctx:set_property("msime_history_status",status or "record-failed"); H.clear(env); return end
         for _,w in ipairs(words) do a,b=b,w end
         env.msime_chain = {a=a,b=b,at=now()}

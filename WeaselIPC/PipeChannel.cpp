@@ -31,6 +31,9 @@ bool PipeChannelBase::_Ensure() {
       *phandle = _Connect(pname.c_str());
       return !_Invalid(*phandle);
     }
+  } catch (DWORD error) {
+    SetLastError(error);
+    return false;
   } catch (...) {
     return false;
   }
@@ -39,20 +42,25 @@ bool PipeChannelBase::_Ensure() {
 }
 
 HANDLE PipeChannelBase::_Connect(const wchar_t* name) {
+  weasel::trace::Span connect("pipe.connect");
   HANDLE pipe = INVALID_HANDLE_VALUE;
-  while (_Invalid(pipe = _TryConnect()))
-    ::WaitNamedPipe(name, 500);
+  // A busy listener may never free an instance. Competing clients can also
+  // win every race after WaitNamedPipe reports success. Bound the whole loop.
+  const ULONGLONG deadline = GetTickCount64() + 200;
+  while (_Invalid(pipe = _TryConnect())) {
+    const auto now = GetTickCount64();
+    if (now >= deadline)
+      throw DWORD(ERROR_SEM_TIMEOUT);
+    if (!::WaitNamedPipe(name, static_cast<DWORD>(deadline - now)))
+      _ThrowLastError;
+  }
   DWORD mode = PIPE_READMODE_MESSAGE;
   if (!SetNamedPipeHandleState(pipe, &mode, NULL, NULL)) {
-    _ThrowLastError;
+    const DWORD error = GetLastError();
+    CloseHandle(pipe);
+    throw error;
   }
   return pipe;
-}
-
-void PipeChannelBase::_Reconnect() {
-  HANDLE* phandle = _GetPipeHandle();
-  _FinalizePipe(*phandle);
-  _Ensure();
 }
 
 HANDLE PipeChannelBase::_TryConnect() {
@@ -70,10 +78,16 @@ HANDLE PipeChannelBase::_TryConnect() {
 
 size_t PipeChannelBase::_WritePipe(HANDLE pipe, size_t s, char* b) {
   DWORD lwritten;
-  if (!::WriteFile(pipe, b, s, &lwritten, NULL) || lwritten <= 0) {
-    _ThrowLastError;
+  {
+    weasel::trace::Span write("pipe.write");
+    if (!::WriteFile(pipe, b, s, &lwritten, NULL) || lwritten <= 0) {
+      _ThrowLastError;
+    }
   }
-  ::FlushFileBuffers(pipe);
+  // Message pipes preserve ordering. Transact reads the reply next; the
+  // server reads the next request. Neither needs a second peer-read barrier.
+  if (lwritten != s)
+    throw DWORD(ERROR_WRITE_FAULT);
   return lwritten;
 }
 
@@ -90,6 +104,8 @@ void PipeChannelBase::_Receive(HANDLE pipe, LPVOID msg, size_t rec_len) {
   ctx->received_bytes = 0;
   DWORD lread;
   BOOL success = ::ReadFile(pipe, msg, rec_len, &lread, NULL);
+  if ((success || GetLastError() == ERROR_MORE_DATA) && lread != rec_len)
+    throw DWORD(ERROR_INVALID_DATA);
   if (!success) {
     _ThrowIfNot(ERROR_MORE_DATA);
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <WeaselTrace.h>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -33,25 +34,44 @@ class KeyEditQueue {
   Id revision() const { return serial_; }
 
   Id Append(const wchar_t* data, size_t length) {
-    entries_.push_back({++serial_, std::wstring(data, length)});
+    entries_.push_back({++serial_, std::wstring(data, length),
+                        trace::CurrentId(), {}});
+    auto& entry = entries_.back();
+    entry.wait.Start("tsf.edit_wait", entry.correlation);
     return serial_;
   }
   void Cancel(Id id) {
     for (auto it = entries_.begin(); it != entries_.end(); ++it) {
       if (it->id == id) {
+        trace::Span cancelled("tsf.edit_cancel", it->correlation);
         entries_.erase(it);
         return;
       }
     }
   }
-  void Clear() { entries_.clear(); }
+  void Clear() {
+    for (auto& entry : entries_) {
+      trace::Span cancelled("tsf.edit_cancel", entry.correlation);
+      entry.wait.End();
+    }
+    entries_.clear();
+  }
   bool Pending() const { return applying_ || !entries_.empty(); }
 
   // A synchronous B grant can overtake an asynchronous A grant. Apply A
   // before B using B's same-context write cookie. A's late grant is a no-op.
   void Grant(Id id) {
-    if (id > granted_)
-      granted_ = id;
+    if (id <= granted_)
+      return;
+    // The *first usable* cookie ends the wait, even if it is a later
+    // edit's cookie. The original callback can arrive much later.
+    for (auto& entry : entries_) {
+      if (entry.id > id)
+        break;
+      if (entry.id > granted_)
+        entry.wait.End();
+    }
+    granted_ = id;
   }
   template <typename Apply>
   void Drain(Apply apply) {
@@ -59,6 +79,7 @@ class KeyEditQueue {
       return;  // A nested grant extended the current drain.
     applying_ = true;
     while (!entries_.empty() && entries_.front().id <= granted_) {
+      trace::Span applying("tsf.apply", entries_.front().correlation);
       auto reply = std::move(entries_.front().response);
       entries_.pop_front();
       apply(reply);
@@ -70,6 +91,8 @@ class KeyEditQueue {
   struct Entry {
     Id id;
     std::wstring response;
+    uint64_t correlation;
+    trace::Pending wait;
   };
   std::deque<Entry> entries_;
   Id serial_ = 0, granted_ = 0;
@@ -79,6 +102,8 @@ class KeyEditQueue {
 // The timer is for failed/cancelled async lock requests only. Normal edits
 // resume a deferred pull on completion, including cancellation by the host.
 struct PendingEditState {
+  // At most one refresh request is outstanding per context generation.
+  trace::Pending refresh_wait;
   unsigned int count = 0;
   bool refreshing = false;
   bool resume_posted = false;

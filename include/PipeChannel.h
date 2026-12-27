@@ -2,6 +2,7 @@
 #include <string>
 #include <memory>
 #include <windows.h>
+#include <WeaselTrace.h>
 #include <boost/interprocess/streams/bufferstream.hpp>
 #include <boost/thread.hpp>
 #include <boost/thread/tss.hpp>
@@ -30,8 +31,6 @@ class PipeChannelBase {
   bool _Ensure();
   /* Connect pipe as client */
   HANDLE _Connect(const wchar_t* name);
-  /* To reconnect message pipe */
-  void _Reconnect();
   /* Try to connect for one time */
   HANDLE _TryConnect();
   size_t _WritePipe(HANDLE p, size_t s, char* b);
@@ -118,11 +117,30 @@ class PipeChannel : public PipeChannelBase {
     return *this;
   }
 
-  _TyRes Transact(Msg& msg) {
-    _Ensure();
-    HANDLE* phandle = _GetPipeHandle();
-    _Send(*phandle, msg);
-    return _ReceiveResponse();
+  enum class Delivery { Unsent, AwaitingReply, Confirmed };
+
+  _TyRes Transact(Msg& msg, Delivery* outcome = nullptr) {
+    if (outcome) *outcome = Delivery::Unsent;
+    try {
+      if (!_Ensure()) {
+        const DWORD error = GetLastError();
+        trace::Mark("rpc.unsent");
+        throw error;
+      }
+      _Send(*_GetPipeHandle(), msg);
+      if (outcome) *outcome = Delivery::AwaitingReply;
+      trace::Mark("rpc.written");
+      auto response = _ReceiveResponse();
+      if (outcome) *outcome = Delivery::Confirmed;
+      return response;
+    } catch (...) {
+      // A partial transaction has no safe replay point. Invalidate both
+      // directions so that a late reply cannot satisfy a later request.
+      _GetContext()->received_bytes = 0;
+      ClearBufferStream();
+      Disconnect();
+      throw;
+    }
   }
 
   void ClearBufferStream() {
@@ -156,7 +174,6 @@ class PipeChannel : public PipeChannelBase {
     auto ctx = _GetContext();
     ctx->received_bytes = 0;
     char* pbuff = ctx->buffer.get();
-    DWORD lwritten = 0;
 
     *reinterpret_cast<Msg*>(pbuff) = msg;
     size_t body_bytes = 0;
@@ -170,16 +187,13 @@ class PipeChannel : public PipeChannelBase {
     if (data_sz > buff_size)
       data_sz = buff_size;
 
-    try {
-      _WritePipe(pipe, data_sz, pbuff);
-    } catch (...) {
-      _Reconnect();
-      _WritePipe(_GetPipeHandle(), data_sz, pbuff);
-    }
+    _WritePipe(pipe, data_sz, pbuff);
     ClearBufferStream();
   }
 
   _TyRes _ReceiveResponse() {
+    // The server uses _Receive for idle waits; only time client replies.
+    trace::Span read("pipe.read");
     HANDLE* phandle = _GetPipeHandle();
     _TyRes result;
     _Receive(*phandle, &result, sizeof(result));

@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include <WeaselTrace.h>
 
 #include <WeaselIPCData.h>
 #include <shellapi.h>
@@ -275,10 +276,12 @@ STDMETHODIMP WeaselTSF::OnActivated(REFCLSID clsid,
 }
 
 void WeaselTSF::_Reconnect() {
+  weasel::trace::Span stage("tsf.reconnect");
   // A new session can reuse the very same server-side numeric ID.
   _ResetPendingEdits();
   m_client.Disconnect();
-  m_client.Connect(NULL);
+  if (!m_client.Connect(NULL))
+    return;
   m_client.StartSession();
   weasel::ResponseParser parser(NULL, NULL, &_status, NULL, &_cand->style());
   bool ok = m_client.GetResponseData(std::ref(parser));
@@ -290,6 +293,7 @@ void WeaselTSF::_Reconnect() {
 static unsigned int retry = 0;
 
 bool WeaselTSF::_EnsureServerConnected() {
+  weasel::trace::Span stage("tsf.connection");
   if (!m_client.Echo()) {
     _Reconnect();
     retry++;

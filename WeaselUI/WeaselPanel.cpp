@@ -1,4 +1,5 @@
 #include "WeaselPanel.h"
+#include <WeaselTrace.h>
 #include "FullScreenLayout.h"
 #include "HorizontalLayout.h"
 #include "VHorizontalLayout.h"
@@ -149,7 +150,10 @@ bool WeaselPanel::IsCountingDown() const {
 void WeaselPanel::ShowWindow(int nCmdShow) {
   if (IsLoaderLockHeld())
     return;
-  ::ShowWindow(m_hWnd, nCmdShow);
+  {
+    trace::Span visibility(nCmdShow == SW_HIDE ? "ui.hide" : "ui.show");
+    ::ShowWindow(m_hWnd, nCmdShow);
+  }
   if (m_pD2D) {
     if (nCmdShow != SW_HIDE) {
       // ensure window resources exist when showing
@@ -236,6 +240,7 @@ void WeaselPanel::MoveTo(RECT rc) {
 }
 
 bool WeaselPanel::_ResizeWindow() {
+  weasel::trace::Span timing("ui.resize");
   // SetWindowPos can re-enter Refresh() and replace the owning layout.
   const CSize size = m_layout->GetContentSize();
   const unsigned generation = m_layoutGeneration;
@@ -332,6 +337,7 @@ void WeaselPanel::_UpdateHideCandidates() {
 void WeaselPanel::Refresh() {
   if (!m_hWnd || IsLoaderLockHeld())
     return;
+  trace::Span refresh("ui.refresh");
   if (!m_pD2D)
     m_pD2D = std::make_shared<D2D>(m_style);
   m_pD2D->AttachWindow(m_hWnd);
@@ -349,8 +355,11 @@ void WeaselPanel::Refresh() {
     if (m_pD2D->swapChain)  // only reinit window resources if attached
       m_pD2D->InitDirect2D();
   }
-  _CreateLayout();
-  m_layout->DoLayout();
+  {
+    trace::Span layout("ui.layout");
+    _CreateLayout();
+    m_layout->DoLayout();
+  }
   if (!_ResizeWindow())
     return;
   if (m_preview_mode) {
@@ -459,6 +468,7 @@ void WeaselPanel::_UpdateOffsetY(CRect& arc, CRect& prc) {
 void WeaselPanel::DoPaint() {
   if (IsLoaderLockHeld() || !m_pD2D || !m_layout)
     return;
+  trace::Span paint("ui.paint");
   if (!m_pD2D->IsReady()) {
     m_pD2D->InitDirect2D();
     if (!m_pD2D->IsReady())
@@ -536,7 +546,11 @@ void WeaselPanel::DoPaint() {
     return;
   }
   // Make the swap chain available to the composition engine
-  HRESULT hrPresent = m_pD2D->swapChain->Present(1, 0);  // sync
+  HRESULT hrPresent;
+  {
+    trace::Span present("ui.present");
+    hrPresent = m_pD2D->swapChain->Present(1, 0);  // sync
+  }
   if (hrPresent == DXGI_ERROR_DEVICE_REMOVED ||
       hrPresent == DXGI_ERROR_DEVICE_RESET) {
     DEBUG << "Device lost during Present: " << HRESULTToString(hrPresent);
@@ -929,6 +943,7 @@ void WeaselPanel::_Reposition(bool adj) {
   if (y < rcWorkArea.top)
     y = rcWorkArea.top;
   m_inputPos.bottom = y;
+  trace::Span reposition("ui.reposition");
   SetWindowPos(m_hWnd, HWND_TOPMOST, x, y, 0, 0,
                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
 }

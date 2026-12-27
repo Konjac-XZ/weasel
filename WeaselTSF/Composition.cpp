@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include <WeaselTrace.h>
 #include "WeaselTSF.h"
 #include "EditSession.h"
 #include "ResponseParser.h"
@@ -80,6 +81,7 @@ STDMETHODIMP CStartCompositionEditSession::DoEditSession(TfEditCookie ec) {
 void WeaselTSF::_StartComposition(com_ptr<ITfContext> pContext,
                                   BOOL fCUASWorkaroundEnabled,
                                   TfEditCookie ec) {
+  weasel::trace::Span stage("tsf.start");
   com_ptr<CStartCompositionEditSession> pStartCompositionEditSession;
   pStartCompositionEditSession.Attach(
       new CStartCompositionEditSession(this, pContext, fCUASWorkaroundEnabled));
@@ -140,6 +142,7 @@ void WeaselTSF::_EndComposition(com_ptr<ITfContext> pContext,
                                 BOOL clear,
                                 BOOL endUI,
                                 TfEditCookie ec) {
+  weasel::trace::Span stage("tsf.end");
   CEndCompositionEditSession* pEditSession;
   HRESULT hr;
   com_ptr<ITfComposition> pComposition = _pComposition;
@@ -248,6 +251,7 @@ STDMETHODIMP CGetTextExtentEditSession::DoEditSession(TfEditCookie ec) {
 /* Composition Window Handling */
 BOOL WeaselTSF::_UpdateCompositionWindow(com_ptr<ITfContext> pContext,
                                          TfEditCookie ec) {
+  weasel::trace::Span stage("tsf.extent");
   com_ptr<ITfContextView> pContextView;
   if (!pContext || pContext != _pEditSessionContext ||
       pContext->GetActiveView(&pContextView) != S_OK || !pContextView ||
@@ -362,6 +366,7 @@ BOOL WeaselTSF::_ShowInlinePreedit(
     com_ptr<ITfContext> pContext,
     const std::shared_ptr<weasel::Context> context,
     TfEditCookie ec) {
+  weasel::trace::Span stage("tsf.preedit");
   com_ptr<CInlinePreeditEditSession> pEditSession;
   pEditSession.Attach(
       new CInlinePreeditEditSession(this, pContext, _pComposition, context));
@@ -424,6 +429,7 @@ STDMETHODIMP CInsertTextEditSession::DoEditSession(TfEditCookie ec) {
 BOOL WeaselTSF::_InsertText(com_ptr<ITfContext> pContext,
                             const std::wstring& text,
                             TfEditCookie ec) {
+  weasel::trace::Span stage("tsf.insert");
   CInsertTextEditSession* pEditSession;
   HRESULT hr;
 
