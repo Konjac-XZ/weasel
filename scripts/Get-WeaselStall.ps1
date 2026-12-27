@@ -14,7 +14,14 @@ $from=$center-1000L*$Seconds
 $to=$center+1000L*$Seconds
 if (!(Test-Path -LiteralPath $Directory)) { return }
 $found=foreach($file in Get-ChildItem -LiteralPath $Directory -Filter 'stall-*.jsonl' -File) {
-  foreach($line in [IO.File]::ReadLines($file.FullName)) {
+  # The observer keeps its active log open for writing.
+  try {
+    $stream=[IO.File]::Open($file.FullName,[IO.FileMode]::Open,[IO.FileAccess]::Read,
+        ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+  } catch [IO.FileNotFoundException] { continue }
+  try {
+    $reader=[IO.StreamReader]::new($stream)
+    while ($null -ne ($line=$reader.ReadLine())) {
     if ($line -notmatch '^\{"at":(\d+)') { continue }
     $start=[long]$Matches[1]
     if ($start -gt $to) { continue }
@@ -36,6 +43,7 @@ $found=foreach($file in Get-ChildItem -LiteralPath $Directory -Filter 'stall-*.j
       Pending=$event.pending
       Frames=if($event.stack.ok){$event.stack.frames -join ' > '}else{$event.stack.error}
     }
-  }
+    }
+  } finally { $stream.Dispose() }
 }
 $found | Sort-Object Beijing,Id,Stage
